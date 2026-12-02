@@ -90,7 +90,18 @@ def get_github_oauth_service(
         client_secret=settings.github_client_secret,
         redirect_uri=settings.github_redirect_uri,
         auth_repository=repository,
+        app_slug=settings.github_app_slug,
     )
+
+
+def _redirect_to_github_app_installation(
+    request: Request,
+    oauth_service: GitHubOAuthService,
+) -> RedirectResponse:
+    state = secrets.token_urlsafe(32)
+    request.session["github_install_state"] = state
+    install_url = oauth_service.get_install_url(oauth_service.app_slug, state)
+    return RedirectResponse(install_url, status_code=303)
 
 
 async def get_current_user(
@@ -282,11 +293,33 @@ async def github_callback(  # noqa: C901, PLR0912
     request: Request,
     code: str | None = None,
     state: str | None = None,
+    installation_id: int | None = None,
     error: str | None = None,
     error_description: str | None = None,
     oauth_service: GitHubOAuthService = Depends(get_github_oauth_service),  # noqa: B008
     repository: AuthRepository = Depends(get_auth_repository),  # noqa: B008
 ):
+    if installation_id is not None:
+        saved_install_state = request.session.pop("github_install_state", None)
+        if (
+            not state
+            or not saved_install_state
+            or not secrets.compare_digest(state, saved_install_state)
+        ):
+            return RedirectResponse(
+                f"/login?notice={quote_plus('Invalid GitHub App installation state.')}&notice_type=danger",
+                status_code=303,
+            )
+        if not request.session.get("user_id"):
+            return RedirectResponse(
+                f"/login?notice={quote_plus('Please sign in again to finish connecting GitHub.')}&notice_type=danger",
+                status_code=303,
+            )
+        return RedirectResponse(
+            f"/profile?notice={quote_plus('GitHub App installed successfully.')}&notice_type=success",
+            status_code=303,
+        )
+
     if error:
         err_msg = error_description or error
         return RedirectResponse(
@@ -341,6 +374,19 @@ async def github_callback(  # noqa: C901, PLR0912
             status_code=303,
         )
 
+    needs_app_installation = False
+    if oauth_service.app_slug:
+        try:
+            needs_app_installation = not await oauth_service.has_app_installation(
+                access_token,
+                oauth_service.app_slug,
+            )
+        except AuthError:
+            return RedirectResponse(
+                f"/login?notice={quote_plus('Failed to check GitHub App installation status.')}&notice_type=danger",
+                status_code=303,
+            )
+
     github_id = profile["github_id"]
     email = profile.get("email")
     display_name = profile.get("name") or profile.get("login")
@@ -368,6 +414,8 @@ async def github_callback(  # noqa: C901, PLR0912
         if refresh_token_enc:
             user.github_refresh_token_encrypted = refresh_token_enc
         await repository.commit()
+        if needs_app_installation:
+            return _redirect_to_github_app_installation(request, oauth_service)
         return RedirectResponse(
             f"/profile?notice={quote_plus('GitHub account connected successfully.')}&notice_type=success",
             status_code=303,
@@ -433,6 +481,8 @@ async def github_callback(  # noqa: C901, PLR0912
 
     if user.totp_enabled:
         request.session["totp_user_id"] = user.id
+        if needs_app_installation:
+            request.session["github_app_install_needed"] = True
         target = (
             "/admin" if user.system_role == SystemRole.ADMINISTRATOR else "/profile"
         )
@@ -441,6 +491,8 @@ async def github_callback(  # noqa: C901, PLR0912
         )
 
     request.session["user_id"] = user.id
+    if needs_app_installation:
+        return _redirect_to_github_app_installation(request, oauth_service)
     if user.system_role == SystemRole.ADMINISTRATOR:
         request.session["admin"] = True
         return RedirectResponse("/admin", status_code=303)
@@ -699,6 +751,7 @@ async def verify_totp(
     code: str = Form(...),
     auth_repository: AuthRepository = Depends(get_auth_repository),  # noqa: B008
     totp_service: TOTPService = Depends(get_totp_service),  # noqa: B008
+    oauth_service: GitHubOAuthService = Depends(get_github_oauth_service),  # noqa: B008
 ):
     target = request.query_params.get("next", "/profile")
     user_id = request.session.get("totp_user_id") or request.session.get("user_id")
@@ -719,6 +772,9 @@ async def verify_totp(
     request.session["user_id"] = user.id
     if user.system_role == SystemRole.ADMINISTRATOR:
         request.session["admin"] = True
+
+    if request.session.pop("github_app_install_needed", False):
+        return _redirect_to_github_app_installation(request, oauth_service)
 
     if target == "/admin" and user.system_role == SystemRole.ADMINISTRATOR:
         return RedirectResponse("/admin", status_code=303)

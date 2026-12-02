@@ -446,15 +446,23 @@ class GitHubRefreshTokenError(AuthError):
 
 class GitHubOAuthService:
     AUTHORIZE_URL = "https://github.com/login/oauth/authorize"
+    INSTALL_URL = "https://github.com/apps/{app_slug}/installations/new"
     TOKEN_URL = "https://github.com/login/oauth/access_token"
     API_BASE_URL = "https://api.github.com"
-    SCOPE = "read:user,user:email,repo"
 
-    def __init__(self, client_id: str, client_secret: str, redirect_uri: str, auth_repository: AuthRepository):
+    def __init__(
+        self,
+        client_id: str,
+        client_secret: str,
+        redirect_uri: str,
+        auth_repository: AuthRepository,
+        app_slug: str = "",
+    ):
         self.client_id = client_id
         self.client_secret = client_secret
         self.redirect_uri = redirect_uri
         self.auth_repository = auth_repository
+        self.app_slug = app_slug
 
     async def _request_with_token_refresh(
             self,
@@ -523,23 +531,57 @@ class GitHubOAuthService:
             "state": state,
             "code_challenge": code_challenge,
             "code_challenge_method": "S256",
-            "scope": self.SCOPE
         }
         return f"{self.AUTHORIZE_URL}?{urlencode(params)}"
 
-    async def exchange_code_for_tokens(self, code: str, code_verifier: str) -> dict:
+    def get_install_url(self, app_slug: str, state: str) -> str:
+        return f"{self.INSTALL_URL.format(app_slug=app_slug)}?{urlencode({'state': state})}"
+
+    async def has_app_installation(self, access_token: str, app_slug: str) -> bool:
+        page = 1
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            while True:
+                response = await self._request_with_token_refresh(
+                    client,
+                    "GET",
+                    f"{self.API_BASE_URL}/user/installations?per_page=100&page={page}",
+                    access_token=access_token,
+                )
+                try:
+                    response.raise_for_status()
+                    data = response.json()
+                except (httpx.HTTPError, ValueError) as e:
+                    raise AuthError("Failed to check GitHub App installations.") from e
+
+                installations = data.get("installations") if isinstance(data, dict) else None
+                if not isinstance(installations, list):
+                    raise AuthError("GitHub returned an invalid installations response.")
+                if any(
+                    installation.get("app_slug") == app_slug
+                    for installation in installations
+                    if isinstance(installation, dict)
+                ):
+                    return True
+                if len(installations) < 100:
+                    return False
+                page += 1
+
+    async def exchange_code_for_tokens(self, code: str, code_verifier: str | None = None) -> dict:
+        payload = {
+            "client_id": self.client_id,
+            "client_secret": self.client_secret,
+            "code": code,
+            "redirect_uri": self.redirect_uri,
+        }
+        if code_verifier:
+            payload["code_verifier"] = code_verifier
+
         async with httpx.AsyncClient(timeout=10.0) as client:
             try:
                 resp = await client.post(
                     self.TOKEN_URL,
                     headers={"Accept": "application/json"},
-                    data={
-                        "client_id": self.client_id,
-                        "client_secret": self.client_secret,
-                        "code": code,
-                        "redirect_uri": self.redirect_uri,
-                        "code_verifier": code_verifier,
-                    },
+                    data=payload,
                 )
                 resp.raise_for_status()
             except httpx.HTTPError as e:
@@ -604,4 +646,3 @@ class GitHubOAuthService:
                 "avatar_url": user_data.get("avatar_url"),
                 "email": email,
             }
-
