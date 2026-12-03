@@ -4,13 +4,21 @@ import sqlite3
 import uuid
 
 import pytest
+from sqlalchemy import BigInteger
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.pool import NullPool
 
 from neurorulegen.common import models as _models  # noqa: F401
 from neurorulegen.common.config import Settings
 from neurorulegen.common.db import Base, get_db_session
 from neurorulegen.web_controllers.app import create_app
+
+
+@compiles(BigInteger, "sqlite")
+def compile_big_integer_for_sqlite(type_, compiler, **kwargs):
+    return "INTEGER"
+
 
 _TEST_SETTINGS = {
     "POSTGRES_PASSWORD": "test",

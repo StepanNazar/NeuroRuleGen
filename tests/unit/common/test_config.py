@@ -31,3 +31,20 @@ def test_database_url_uses_configured_postgres_connection(test_settings):
     assert settings.database_url.host == "db.example.test"
     assert settings.database_url.port == 5544
     assert settings.database_url.database == "test-db"
+
+
+def test_postgres_dsn_uses_postgresql_driver_and_database(test_settings):
+    dsn = test_settings.postgres_dsn
+
+    assert dsn.startswith("postgresql://")
+    assert dsn.endswith("/neurorulegen")
+
+
+def test_database_url_exposes_configured_password(test_settings):
+    assert test_settings.database_url.password == "test"
+
+
+def test_settings_copy_can_disable_secure_cookies(test_settings):
+    settings = test_settings.model_copy(update={"cookies_secure": False})
+
+    assert settings.cookies_secure is False

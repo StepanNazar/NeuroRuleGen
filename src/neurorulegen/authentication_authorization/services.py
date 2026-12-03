@@ -32,6 +32,11 @@ class UserAlreadyExistsError(AuthError):
 class PasswordPolicyError(AuthError):
     """Raised when a password does not satisfy security requirements."""
 
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
 class TooManyAttemptsError(AuthError):
     """Raised when a user exceeds the allowed number of login attempts."""
 
