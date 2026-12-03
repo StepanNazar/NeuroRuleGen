@@ -10,7 +10,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from starlette.requests import Request
 
 from neurorulegen.ai_agent_runtime.worker import worker_process_main
-from neurorulegen.common.config import get_settings
+from neurorulegen.common.config import Settings, get_settings
 from neurorulegen.user_interface.rendering import ROOT
 from neurorulegen.web_controllers import (
     ai_configuration,
@@ -21,11 +21,9 @@ from neurorulegen.web_controllers import (
 )
 from neurorulegen.web_controllers.middlewares import CSRFHeaderProtectionMiddleware
 
-settings = get_settings()
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
-    app.state.settings = settings
+async def worker_lifespan(app: FastAPI):
     stop_event = multiprocessing.Event()
     worker_process = multiprocessing.Process(
         target=worker_process_main,
@@ -43,40 +41,50 @@ async def lifespan(app: FastAPI):
         if worker_process.is_alive():
             worker_process.terminate()
 
-app = FastAPI(title="NeuroRuleGen", lifespan=lifespan)
 
-app.add_middleware(
-    SessionMiddleware,
-    secret_key=settings.secret_key,
-    session_cookie="neurorulegen_session",
-    max_age=30 * 24 * 3600,
-    same_site="lax",
-    https_only=settings.cookies_secure,
-)
-app.add_middleware(CSRFHeaderProtectionMiddleware)
-ROOT.joinpath("static").mkdir(exist_ok=True)
-app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
-for module in [
-    authentication_authorization,
-    project_management,
-    analysis_management,
-    rule_management,
-    ai_configuration,
-]:
-    app.include_router(module.router)
+def create_app(settings: Settings | None = None) -> FastAPI:
+    """Create the application with injectable configuration."""
+    app_settings = settings if settings is not None else get_settings()
+    app = FastAPI(
+        title="NeuroRuleGen",
+        lifespan=worker_lifespan if app_settings.enable_background_worker else None,
+    )
+    app.state.settings = app_settings
+    app.add_middleware(
+        SessionMiddleware,
+        secret_key=app_settings.secret_key,
+        session_cookie="neurorulegen_session",
+        max_age=30 * 24 * 3600,
+        same_site="lax",
+        https_only=app_settings.cookies_secure,
+    )
+    app.add_middleware(CSRFHeaderProtectionMiddleware)
+    ROOT.joinpath("static").mkdir(exist_ok=True)
+    app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
+    for module in [
+        authentication_authorization,
+        project_management,
+        analysis_management,
+        rule_management,
+        ai_configuration,
+    ]:
+        app.include_router(module.router)
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_exception_handler(
+        request: Request,
+        exc: RequestValidationError,
+    ):
+        """Redirect validation errors back to the page that submitted the form."""
+        print(f"Validation error on {request.url.path}: {exc.errors()}")
+        referer = request.headers.get("referer") or "/"
+        return RedirectResponse(url=referer, status_code=status.HTTP_303_SEE_OTHER)
+
+    @app.get("/")
+    def index():
+        return RedirectResponse("/projects", status_code=303)
+
+    return app
 
 
-@app.exception_handler(RequestValidationError)
-async def validation_exception_handler(request: Request, exc: RequestValidationError):
-    """
-    Handle validation errors by redirecting back to the previous page.
-    """
-    print(f"Validation error on {request.url.path}: {exc.errors()}")
-    referer = request.headers.get("referer") or "/"
-    return RedirectResponse(url=referer, status_code=status.HTTP_303_SEE_OTHER)
-
-
-
-@app.get("/")
-def index():
-    return RedirectResponse("/projects", status_code=303)
+app = create_app()

@@ -47,9 +47,11 @@ class GitHubClient:
         - owner/repo
         """
         clean = repo_str.strip()
-        # Strip trailing slashes and .git
         clean = re.sub(r"\.git$", "", clean.rstrip("/"))
-        match = re.search(r"(?:https?://github\.com/)?([^/]+)/([^/]+)$", clean)
+        match = re.fullmatch(
+            r"(?:https?://github\.com/)?([^/]+)/([^/]+)",
+            clean,
+        )
         if not match:
             raise ValueError(
                 "Invalid GitHub repository format. Expected 'owner/repo' or 'https://github.com/owner/repo'."

@@ -73,5 +73,5 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 "scripts/sqlalchemy_demo.py" = ["T20"] # Allow print for CLI
-"tests/*.py" = ["S101", "PLR2004"] # Allow use of assert and magic numbers in tests
+"tests/**/*.py" = ["S101", "PLR2004"] # Allow use of assert and magic numbers in tests
 "alembic/*.py" = ["E402"] # Allow not top-level imports in alembic scripts

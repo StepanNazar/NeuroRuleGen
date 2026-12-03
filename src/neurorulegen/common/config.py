@@ -14,6 +14,7 @@ class Settings(BaseSettings):
     secret_key: str
     password_pepper: str
     cookies_secure: bool = False
+    enable_background_worker: bool = True
     hcaptcha_sitekey: str
     hcaptcha_secret: str
     brevo_api_key: str
