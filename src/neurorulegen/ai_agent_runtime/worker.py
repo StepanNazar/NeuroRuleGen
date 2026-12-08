@@ -46,7 +46,6 @@ class AnalysisWorker:
             except Exception as e:
                 logger.error(f"Error recovering stale tasks: {e}")
 
-            # AsyncPostgresSaver.from_conn_string is an async context manager
             async with AsyncPostgresSaver.from_conn_string(self.settings.postgres_dsn) as checkpointer:
                 await checkpointer.setup()
                 github_client = GitHubClient()

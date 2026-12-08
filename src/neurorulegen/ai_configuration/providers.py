@@ -1,14 +1,42 @@
 """AI Provider registry and factory abstractions for LangChain integration."""
 
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from typing import Any
 
 from langchain_azure_ai.chat_models import AzureAIOpenAIApiChatModel
 from langchain_core.language_models import BaseChatModel
+from langchain_google_genai import ChatGoogleGenerativeAI
+
+
+@dataclass(frozen=True)
+class ProviderConfigField:
+    """A non-secret provider configuration field shown in project settings."""
+
+    name: str
+    label: str
+    required: bool = False
+    placeholder: str = ""
 
 
 class AIProviderAdapter(ABC):
-    """Abstract adapter for creating chat models from an AI provider."""
+    """Provider metadata and model construction behind a single extension seam."""
+
+    provider_name: str
+    display_name: str
+    configuration_fields: tuple[ProviderConfigField, ...] = ()
+    _adapter_types: dict[str, type["AIProviderAdapter"]] = {}
+    _instances: dict[str, "AIProviderAdapter"] = {}
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        provider_name = cls.__dict__.get("provider_name")
+        if provider_name:
+            if provider_name in AIProviderAdapter._adapter_types:
+                raise ValueError(
+                    f"AI provider adapter '{provider_name}' is already registered."
+                )
+            AIProviderAdapter._adapter_types[provider_name] = cls
 
     @abstractmethod
     def create_chat_model(
@@ -23,6 +51,18 @@ class AIProviderAdapter(ABC):
 
 class AzureAIFoundryAdapter(AIProviderAdapter):
     """Adapter for Azure AI Foundry models using langchain-azure-ai or langchain-openai."""
+
+    provider_name = "azure_ai_foundry"
+    display_name = "Azure AI Foundry"
+    configuration_fields = (
+        ProviderConfigField(
+            name="endpoint",
+            label="Endpoint / Base URL",
+            required=True,
+            placeholder="https://<resource>.openai.azure.com/openai/v1",
+        ),
+        ProviderConfigField(name="project_endpoint", label="Project endpoint"),
+    )
 
     def create_chat_model(
         self,
@@ -45,25 +85,47 @@ class AzureAIFoundryAdapter(AIProviderAdapter):
         return AzureAIOpenAIApiChatModel(**kwargs)
 
 
-class AIProviderRegistry:
-    """Registry allowing easy registration and instantiation of LLM providers."""
+class GeminiDeveloperAPIAdapter(AIProviderAdapter):
+    """Adapter for Google's Gemini Developer API."""
 
-    _adapters: dict[str, AIProviderAdapter] = {
-        "azure_ai_foundry": AzureAIFoundryAdapter(),
-        "azure_foundry": AzureAIFoundryAdapter(),
-    }
+    provider_name = "google_gemini"
+    display_name = "Google Gemini Developer API"
+
+    def create_chat_model(
+        self,
+        model_identifier: str,
+        api_key: str,
+        config: dict[str, Any] | None = None,
+    ) -> BaseChatModel:
+        return ChatGoogleGenerativeAI(model=model_identifier, api_key=api_key)
+
+
+class AIProviderRegistry:
+    """Registry that discovers adapters when their classes are declared."""
 
     @classmethod
     def register_provider(cls, name: str, adapter: AIProviderAdapter) -> None:
-        cls._adapters[name] = adapter
+        AIProviderAdapter._adapter_types[name] = type(adapter)
+        AIProviderAdapter._instances[name] = adapter
 
     @classmethod
     def get_adapter(cls, name: str) -> AIProviderAdapter:
-        if name not in cls._adapters:
+        adapter_type = AIProviderAdapter._adapter_types.get(name)
+        if adapter_type is None:
             raise ValueError(
-                f"Unsupported AI provider '{name}'. Registered: {list(cls._adapters.keys())}"
+                f"Unsupported AI provider '{name}'. Registered: "
+                f"{list(AIProviderAdapter._adapter_types)}"
             )
-        return cls._adapters[name]
+        if name not in AIProviderAdapter._instances:
+            AIProviderAdapter._instances[name] = adapter_type()
+        return AIProviderAdapter._instances[name]
+
+    @classmethod
+    def get_adapters(cls) -> list[AIProviderAdapter]:
+        return [
+            cls.get_adapter(provider_name)
+            for provider_name in AIProviderAdapter._adapter_types
+        ]
 
     @classmethod
     def create_chat_model(

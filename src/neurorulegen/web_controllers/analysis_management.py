@@ -62,13 +62,7 @@ async def new_analysis(
     analysis_service: AnalysisManagementService = Depends(get_analysis_service),  # noqa: B008
 ):
     project = await project_service.get_project_details(project_id, current_user.id)
-    available_models_by_name: dict[str, dict[str, Any]] = {}
-    for available_model in await analysis_service.get_available_models(project_id):
-        available_models_by_name.setdefault(
-            available_model["name"],
-            available_model,
-        )
-    available_models = list(available_models_by_name.values())
+    available_models = await analysis_service.get_available_models(project_id)
 
     return render(
         request,

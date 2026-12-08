@@ -23,39 +23,6 @@
     </section>
     <section class="card">
       <div class="card-body">
-        <h2 class="h5">Azure AI Foundry</h2>
-        <p class="text-secondary small mb-3">Configure your Azure AI Foundry endpoint and API key for this project.</p>
-        <form method="post" action="/projects/{{ project.id }}/ai/credentials/azure">
-          <label class="form-label" for="azure-endpoint">Endpoint / Base URL</label>
-          <input
-            class="form-control mb-3"
-            id="azure-endpoint"
-            name="endpoint"
-            type="text"
-            required
-            placeholder="https://<resource>.services.ai.azure.com/openai/v1"
-            value="{{ configuration.azure_endpoint }}"
-          />
-          <label class="form-label" for="azure-key">API Key</label>
-          <input
-            class="form-control mb-3"
-            id="azure-key"
-            name="api_key"
-            type="password"
-            autocomplete="off"
-            {% if configuration.has_azure_api_key %}
-            placeholder="Configured · enter a new key to replace"
-            {% else %}
-            placeholder="Enter API key"
-            required
-            {% endif %}
-          />
-          <button class="btn btn-primary">Save Azure credentials</button>
-        </form>
-      </div>
-    </section>
-    <section class="card">
-      <div class="card-body">
         <div class="d-flex justify-content-between align-items-center gap-3 mb-3">
           <h2 class="h5 mb-0">Agent Skills</h2>
           <a class="btn btn-primary" href="/projects/{{ project.id }}/skills/new">Add skill</a>
@@ -91,6 +58,57 @@
         </div>
       </div>
     </section>
+    {% for provider in configuration.providers %}
+      <section class="card">
+        <div class="card-body">
+          <h2 class="h5">{{ provider.display_name }}</h2>
+          <p class="small mb-3">
+            Configure the API key used for this provider in this project.
+            {% if provider.models %}
+              Available models: {{ provider.models | join(', ') }}.
+            {% endif %}
+          </p>
+          <form
+            method="post"
+            action="/projects/{{ project.id }}/ai/credentials/{{ provider.name }}"
+          >
+            {% for field in provider.fields %}
+              <label
+                class="form-label"
+                for="{{ provider.name }}-{{ field.name }}"
+              >{{ field.label }}</label>
+              <input
+                class="form-control mb-3"
+                id="{{ provider.name }}-{{ field.name }}"
+                name="{{ field.name }}"
+                type="text"
+                {% if field.required %}required{% endif %}
+                placeholder="{{ field.placeholder }}"
+                value="{{ field.value }}"
+              />
+            {% endfor %}
+            <label
+              class="form-label"
+              for="{{ provider.name }}-api-key"
+            >API Key</label>
+            <input
+              class="form-control mb-3"
+              id="{{ provider.name }}-api-key"
+              name="api_key"
+              type="password"
+              autocomplete="new-password"
+              {% if provider.has_api_key %}
+              placeholder="Configured · enter a new key to replace"
+              {% else %}
+              placeholder="Enter API key"
+              required
+              {% endif %}
+            />
+            <button class="btn btn-primary">Save credentials</button>
+          </form>
+        </div>
+      </section>
+    {% endfor %}
   </div>
 {% endblock %}
 {% block page_scripts %}{{ vite_assets('js/ai_settings.js') }}{% endblock %}

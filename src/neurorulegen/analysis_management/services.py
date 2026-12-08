@@ -9,6 +9,7 @@ import uuid
 
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
+from neurorulegen.ai_configuration.providers import AIProviderRegistry
 from neurorulegen.common.config import get_settings
 
 from neurorulegen.ai_configuration.models import AIModel
@@ -305,16 +306,23 @@ class AnalysisManagementService:
         return mcp_hash, skills_hash
 
     async def get_available_models(self, project_id: int) -> list[dict[str, Any]]:
-        """Return AI models for which the project has valid provider credentials."""
+        """Return database catalog models for providers configured in this project."""
+        adapters_by_name = {
+            adapter.provider_name: adapter
+            for adapter in AIProviderRegistry.get_adapters()
+        }
         creds = await self.ai_config_repo.get_project_credentials(project_id)
         models_out: list[dict[str, Any]] = []
         for c in creds:
+            adapter = adapters_by_name.get(c.provider.name)
+            if adapter is None:
+                continue
             provider_models = await self.ai_config_repo.get_models_for_provider(c.provider_id)
             for m in provider_models:
                 models_out.append({
                     "id": m.id,
                     "name": m.model_identifier,
-                    "provider": c.provider.name,
+                    "provider": adapter.display_name,
                     "provider_id": c.provider_id,
                 })
         return models_out
@@ -457,10 +465,6 @@ class AnalysisManagementService:
         """US-16: Request an AI Pull Request analysis."""
         await self._verify_project_member(project_id, user_id)
 
-        # Verify model has credentials
-        creds = await self.ai_config_repo.get_project_credentials(project_id)
-        configured_provider_ids = {c.provider_id for c in creds}
-
         # Check model exists
         available = await self.get_available_models(project_id)
         chosen = next((m for m in available if m["id"] == model_id), None)
@@ -469,7 +473,6 @@ class AnalysisManagementService:
                 f"Provider credentials for model ID #{model_id} are not configured in this project."
             )
 
-        # Get or create PullRequest record
         pr = await self.pr_repo.get_or_create(
             project_id=project_id,
             github_pr_number=pr_number,

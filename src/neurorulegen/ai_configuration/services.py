@@ -10,6 +10,9 @@ from neurorulegen.ai_configuration.models import (
     MCPTransport,
     ProjectProviderCredential,
 )
+from neurorulegen.ai_configuration.providers import (
+    AIProviderRegistry,
+)
 from neurorulegen.ai_configuration.repository import AIConfigurationRepository
 
 
@@ -66,6 +69,12 @@ class AIConfigurationService:
                 "Only Quality/Security Engineer can manage AI configuration."
             )
 
+    async def sync_provider_catalog(self) -> None:
+        """Ensure each registered provider exists in the database catalog."""
+        for adapter in AIProviderRegistry.get_adapters():
+            await self.repository.get_or_create_provider(adapter.provider_name)
+        await self.repository.commit()
+
     async def get_project_settings(
         self, project_id: int, user_id: int
     ) -> dict[str, Any]:
@@ -73,6 +82,8 @@ class AIConfigurationService:
         project = await self.repository.get_project(project_id)
         if not project:
             raise AIConfigurationNotFoundError("Project not found.")
+
+        await self.sync_provider_catalog()
 
         # Skills
         skills = await self.repository.get_agent_skills(project_id)
@@ -93,26 +104,54 @@ class AIConfigurationService:
                 **conn_cfg,
             }
 
-        # Azure AI Foundry credential status
-        provider = await self.repository.get_provider_by_name("azure_ai_foundry")
-        endpoint_val = ""
-        has_api_key = False
-        if provider:
-            cred = await self.repository.get_credential(project_id, provider.id)
-            if cred:
-                has_api_key = bool(cred.api_key_encrypted)
-                if cred.config_encrypted:
-                    try:
-                        cfg = json.loads(cred.config_encrypted.decode("utf-8"))
-                        endpoint_val = cfg.get("endpoint", "")
-                    except Exception:
-                        endpoint_val = ""
+        provider_settings = []
+        for adapter in AIProviderRegistry.get_adapters():
+            provider = await self.repository.get_provider_by_name(
+                adapter.provider_name
+            )
+            if provider is None:
+                continue
+            credential = await self.repository.get_credential(project_id, provider.id)
+            models = await self.repository.get_models_for_provider(provider.id)
+            provider_config = {}
+            if credential and credential.config_encrypted:
+                try:
+                    provider_config = json.loads(
+                        credential.config_encrypted.decode("utf-8")
+                    )
+                except (UnicodeDecodeError, json.JSONDecodeError) as error:
+                    raise AIConfigurationValidationError(
+                        f"Stored configuration for {adapter.display_name} is invalid."
+                    ) from error
+                if not isinstance(provider_config, dict):
+                    raise AIConfigurationValidationError(
+                        f"Stored configuration for {adapter.display_name} is invalid."
+                    )
+            provider_settings.append(
+                {
+                    "name": adapter.provider_name,
+                    "display_name": adapter.display_name,
+                    "has_api_key": bool(
+                        credential and credential.api_key_encrypted
+                    ),
+                    "fields": [
+                        {
+                            "name": field.name,
+                            "label": field.label,
+                            "required": field.required,
+                            "placeholder": field.placeholder,
+                            "value": provider_config.get(field.name, ""),
+                        }
+                        for field in adapter.configuration_fields
+                    ],
+                    "models": [model.model_identifier for model in models],
+                }
+            )
 
         return {
             "additional_system_prompt": project.additional_system_prompt or "",
             "mcp_json": json.dumps(mcp_dict, indent=2),
-            "azure_endpoint": endpoint_val,
-            "has_azure_api_key": has_api_key,
+            "providers": provider_settings,
             "skills": [
                 {
                     "id": s.id,
@@ -203,41 +242,81 @@ class AIConfigurationService:
         await self.repository.sync_mcp_servers(project_id, servers_to_sync)
         await self.repository.commit()
 
-    async def save_azure_foundry_credentials(
+    async def save_provider_credentials(
         self,
         project_id: int,
         user_id: int,
-        endpoint: str,
-        api_key: str | None = None,
+        provider_name: str,
+        api_key: str | None,
+        configuration: dict[str, str],
     ) -> ProjectProviderCredential:
         await self._assert_project_engineer(project_id, user_id)
 
-        clean_endpoint = endpoint.strip()
-        if not clean_endpoint:
-            raise AIConfigurationValidationError("Azure Endpoint URL cannot be empty.")
+        try:
+            adapter = AIProviderRegistry.get_adapter(provider_name)
+        except ValueError as error:
+            raise AIConfigurationNotFoundError(
+                f"AI provider '{provider_name}' is not supported."
+            ) from error
 
-        provider = await self.repository.get_or_create_provider("azure_ai_foundry")
-        existing_cred = await self.repository.get_credential(project_id, provider.id)
-
-        if not api_key and not existing_cred:
+        allowed_fields = {field.name: field for field in adapter.configuration_fields}
+        unknown_fields = configuration.keys() - allowed_fields.keys()
+        if unknown_fields:
             raise AIConfigurationValidationError(
-                "API key is required for initial Azure AI Foundry configuration."
+                f"Unsupported configuration fields: {', '.join(sorted(unknown_fields))}."
             )
+
+        provider = await self.repository.get_or_create_provider(adapter.provider_name)
+        existing_cred = await self.repository.get_credential(project_id, provider.id)
+        if not api_key or not api_key.strip():
+            if not existing_cred:
+                raise AIConfigurationValidationError(
+                    f"API key is required for initial {adapter.display_name} configuration."
+                )
+
+        existing_config: dict[str, Any] = {}
+        if existing_cred and existing_cred.config_encrypted:
+            try:
+                existing_config = json.loads(
+                    existing_cred.config_encrypted.decode("utf-8")
+                )
+            except (UnicodeDecodeError, json.JSONDecodeError) as error:
+                raise AIConfigurationValidationError(
+                    f"Stored configuration for {adapter.display_name} is invalid."
+                ) from error
+            if not isinstance(existing_config, dict):
+                raise AIConfigurationValidationError(
+                    f"Stored configuration for {adapter.display_name} is invalid."
+                )
+
+        config_data = {
+            field_name: str(value).strip()
+            for field_name, value in existing_config.items()
+            if field_name in allowed_fields
+        }
+        for field_name, value in configuration.items():
+            clean_value = value.strip()
+            if clean_value:
+                config_data[field_name] = clean_value
+            else:
+                config_data.pop(field_name, None)
+
+        for field in adapter.configuration_fields:
+            if field.required and not config_data.get(field.name):
+                raise AIConfigurationValidationError(
+                    f"{field.label} is required for {adapter.display_name}."
+                )
 
         api_key_bytes = (
             api_key.strip().encode("utf-8")
             if api_key and api_key.strip()
             else (existing_cred.api_key_encrypted if existing_cred else b"")
         )
-
-        config_data = {"endpoint": clean_endpoint}
-        config_bytes = json.dumps(config_data).encode("utf-8")
-
         cred = await self.repository.upsert_credential(
             project_id=project_id,
             provider_id=provider.id,
             api_key_encrypted=api_key_bytes,
-            config_encrypted=config_bytes,
+            config_encrypted=json.dumps(config_data).encode("utf-8"),
         )
         await self.repository.commit()
         return cred

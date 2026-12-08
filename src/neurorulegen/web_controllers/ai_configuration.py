@@ -112,22 +112,30 @@ async def save_prompt_and_mcp(
         )
 
 
-@router.post("/projects/{project_id}/ai/credentials/azure")
-async def save_azure_credentials(
+@router.post("/projects/{project_id}/ai/credentials/{provider_name}")
+async def save_provider_credentials(
+    request: Request,
     project_id: int,
-    endpoint: Annotated[str, Form()],
-    api_key: Annotated[str, Form()] = "",
+    provider_name: str,
     current_user: User = Depends(get_current_activated_user),  # noqa: B008
     ai_service: AIConfigurationService = Depends(get_ai_configuration_service),  # noqa: B008
 ):
     try:
-        await ai_service.save_azure_foundry_credentials(
+        form_data = await request.form()
+        api_key_value = form_data.get("api_key", "")
+        configuration = {
+            key: value
+            for key, value in form_data.items()
+            if key != "api_key" and isinstance(value, str)
+        }
+        await ai_service.save_provider_credentials(
             project_id=project_id,
             user_id=current_user.id,
-            endpoint=endpoint,
-            api_key=api_key or None,
+            provider_name=provider_name,
+            api_key=api_key_value if isinstance(api_key_value, str) else None,
+            configuration=configuration,
         )
-        notice = quote_plus("Azure AI Foundry credentials saved successfully.")
+        notice = quote_plus("AI provider credentials saved successfully.")
         return RedirectResponse(
             f"/projects/{project_id}/ai?notice={notice}&notice_type=success",
             status_code=303,
