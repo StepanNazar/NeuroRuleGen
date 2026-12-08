@@ -14,18 +14,7 @@
           required
           {{ 'readonly' if not editable }}
         />
-        <label class="form-label" for="description">Description</label
-        ><textarea
-          class="form-control mb-3"
-          id="description"
-          name="description"
-          rows="3"
-          {{ 'readonly' if not editable }}
-        >
-{{ rule.description }}</textarea>
         <dl class="row g-2">
-          <dt class="col-12 col-md-4 text-body-secondary">Author</dt>
-          <dd class="col-12 col-md-8 text-break">developer@example.com</dd>
           <dt class="col-12 col-md-4 text-body-secondary">Status</dt>
           <dd class="col-12 col-md-8 text-break">
             <span data-rule-badge class="badge text-bg-secondary">{{ rule.status }} </span>

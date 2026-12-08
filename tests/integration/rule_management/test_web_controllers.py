@@ -1,0 +1,167 @@
+PROJECT_ID = 401
+OWNER_ID = 301
+DEVELOPER_ID = 302
+OUTSIDER_ID = 303
+
+
+def _same_origin_headers():
+    return {"sec-fetch-site": "same-origin"}
+
+
+def test_developer_creates_draft_visible_to_project_members(rule_client):
+    client, authenticated_user, users = rule_client
+    authenticated_user["user"] = users[DEVELOPER_ID]
+
+    response = client.post(
+        f"/projects/{PROJECT_ID}/rules/new",
+        data={
+            "name": "  Avoid shell injection  ",
+            "description": "Description is not persisted",
+            "code": "def analyze(tree):\n    return []\n",
+        },
+        headers=_same_origin_headers(),
+        follow_redirects=False,
+    )
+
+    assert response.status_code == 303
+    rule_id = response.headers["location"].rsplit("/", maxsplit=1)[1]
+    saved_rule = client.get(f"/projects/{PROJECT_ID}/rules/{rule_id}")
+    assert saved_rule.status_code == 200
+    assert "Avoid shell injection" in saved_rule.text
+    assert "Draft" in saved_rule.text
+
+    authenticated_user["user"] = users[OWNER_ID]
+    filtered_list = client.get(
+        f"/projects/{PROJECT_ID}/rules", params={"status": "Draft"}
+    )
+    assert filtered_list.status_code == 200
+    assert "Avoid shell injection" in filtered_list.text
+
+
+def test_only_quality_security_engineer_can_edit_or_change_state(rule_client):
+    client, authenticated_user, users = rule_client
+    authenticated_user["user"] = users[DEVELOPER_ID]
+    created = client.post(
+        f"/projects/{PROJECT_ID}/rules/new",
+        data={"name": "Original rule", "code": "return []"},
+        headers=_same_origin_headers(),
+        follow_redirects=False,
+    )
+    rule_id = int(created.headers["location"].rsplit("/", maxsplit=1)[1])
+
+    edit_response = client.post(
+        f"/projects/{PROJECT_ID}/rules/{rule_id}",
+        data={"name": "Changed rule", "code": "return [1]"},
+        headers=_same_origin_headers(),
+    )
+    state_response = client.put(
+        f"/api/projects/{PROJECT_ID}/rules/{rule_id}/status",
+        headers=_same_origin_headers(),
+    )
+    assert edit_response.status_code == 403
+    assert state_response.status_code == 403
+
+    authenticated_user["user"] = users[OWNER_ID]
+    saved_rule = client.get(f"/projects/{PROJECT_ID}/rules/{rule_id}")
+    assert "Original rule" in saved_rule.text
+    assert "Changed rule" not in saved_rule.text
+
+
+def test_quality_security_engineer_advances_and_toggles_rule_state(rule_client):
+    client, authenticated_user, users = rule_client
+    authenticated_user["user"] = users[DEVELOPER_ID]
+    created = client.post(
+        f"/projects/{PROJECT_ID}/rules/new",
+        data={"name": "Stateful rule", "code": "return []"},
+        headers=_same_origin_headers(),
+        follow_redirects=False,
+    )
+    rule_id = int(created.headers["location"].rsplit("/", maxsplit=1)[1])
+
+    authenticated_user["user"] = users[OWNER_ID]
+    statuses = []
+    for expected in ("Disabled", "Enabled", "Disabled"):
+        response = client.put(
+            f"/api/projects/{PROJECT_ID}/rules/{rule_id}/status",
+            headers=_same_origin_headers(),
+        )
+        assert response.status_code == 200
+        statuses.append(response.json()["status"])
+        assert response.json()["status"] == expected
+
+    assert statuses == ["Disabled", "Enabled", "Disabled"]
+
+
+def test_quality_security_engineer_edits_existing_rule(rule_client):
+    client, authenticated_user, users = rule_client
+    authenticated_user["user"] = users[DEVELOPER_ID]
+    created = client.post(
+        f"/projects/{PROJECT_ID}/rules/new",
+        data={"name": "Before edit", "code": "return []"},
+        headers=_same_origin_headers(),
+        follow_redirects=False,
+    )
+    rule_id = int(created.headers["location"].rsplit("/", maxsplit=1)[1])
+
+    authenticated_user["user"] = users[OWNER_ID]
+    response = client.post(
+        f"/projects/{PROJECT_ID}/rules/{rule_id}",
+        data={"name": "After edit", "code": "return ['finding']"},
+        headers=_same_origin_headers(),
+        follow_redirects=False,
+    )
+    assert response.status_code == 303
+
+    saved_rule = client.get(f"/projects/{PROJECT_ID}/rules/{rule_id}")
+    assert saved_rule.status_code == 200
+    assert "After edit" in saved_rule.text
+    assert "Before edit" not in saved_rule.text
+
+
+def test_rule_names_are_unique_within_a_project(rule_client):
+    client, authenticated_user, users = rule_client
+    authenticated_user["user"] = users[DEVELOPER_ID]
+    form = {"name": "Unique rule", "code": "return []"}
+    first = client.post(
+        f"/projects/{PROJECT_ID}/rules/new",
+        data=form,
+        headers=_same_origin_headers(),
+        follow_redirects=False,
+    )
+    duplicate = client.post(
+        f"/projects/{PROJECT_ID}/rules/new",
+        data=form,
+        headers=_same_origin_headers(),
+        follow_redirects=False,
+    )
+
+    assert first.status_code == 303
+    assert duplicate.status_code == 409
+
+
+def test_rule_creation_rejects_empty_name_or_code(rule_client):
+    client, authenticated_user, users = rule_client
+    authenticated_user["user"] = users[DEVELOPER_ID]
+
+    empty_name = client.post(
+        f"/projects/{PROJECT_ID}/rules/new",
+        data={"name": "  ", "code": "return []"},
+        headers=_same_origin_headers(),
+    )
+    empty_code = client.post(
+        f"/projects/{PROJECT_ID}/rules/new",
+        data={"name": "Named rule", "code": " \n "},
+        headers=_same_origin_headers(),
+    )
+
+    assert empty_name.status_code == 400
+    assert empty_code.status_code == 400
+
+
+def test_non_member_cannot_list_project_rules(rule_client):
+    client, authenticated_user, users = rule_client
+    authenticated_user["user"] = users[OUTSIDER_ID]
+
+    response = client.get(f"/projects/{PROJECT_ID}/rules")
+
+    assert response.status_code == 403
