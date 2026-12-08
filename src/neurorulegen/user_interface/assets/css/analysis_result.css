@@ -14,6 +14,16 @@
   vertical-align: top;
   white-space: normal;
 }
+tr.finding-highlight td {
+  background-color: rgba(13, 110, 253, 0.14) !important;
+}
+.finding-highlight .d2h-code-side-linenumber,
+.finding-highlight .d2h-code-linenumber {
+  border-left: 3px solid #0d6efd;
+}
+.finding-unmapped {
+  padding: 0.25rem;
+}
 .d2h-file-collapse,
 .d2h-file-switch {
   display: none;
