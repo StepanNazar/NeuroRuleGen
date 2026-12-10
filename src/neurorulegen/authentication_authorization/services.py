@@ -449,6 +449,11 @@ class TOTPService:
 class GitHubRefreshTokenError(AuthError):
     """Raised when a GitHub refresh token is invalid or expired."""
 
+
+class GitHubTokenNotConfiguredError(AuthError):
+    """Raised when the user has not connected a GitHub account."""
+
+
 class GitHubOAuthService:
     AUTHORIZE_URL = "https://github.com/login/oauth/authorize"
     INSTALL_URL = "https://github.com/apps/{app_slug}/installations/new"
@@ -475,7 +480,9 @@ class GitHubOAuthService:
             method: str,
             url: str,
             user_id: int | None = None,
-            access_token: str | None = None
+            access_token: str | None = None,
+            headers: dict[str, str] | None = None,
+            params: dict[str, str] | None = None,
     ) -> httpx.Response:
         user = None
         if access_token is None:
@@ -483,13 +490,19 @@ class GitHubOAuthService:
                 raise ValueError("Either access_token or user_id must be provided.")
             user = await self.auth_repository.get_user_by_id(user_id)
             if not user or not user.github_access_token_encrypted:
-                raise AuthError("User does not have a GitHub access token.")
+                raise GitHubTokenNotConfiguredError(
+                    "User does not have a GitHub access token."
+                )
             access_token = user.github_access_token_encrypted.decode()
 
-        headers = self._api_headers(access_token)
+        auth_headers = self._api_headers(access_token)
+        request_headers = httpx.Headers({**auth_headers, **(headers or {})})
+        request_headers["Authorization"] = auth_headers["Authorization"]
 
         try:
-            response = await client.request(method.upper(), url, headers=headers)
+            response = await client.request(
+                method.upper(), url, headers=request_headers, params=params
+            )
         except httpx.HTTPError as e:
             raise AuthError from e
 
@@ -514,9 +527,13 @@ class GitHubOAuthService:
 
             # Retry the request with the new access token
             access_token = new_tokens["access_token"]
-            headers = self._api_headers(access_token)
+            auth_headers = self._api_headers(access_token)
+            request_headers = httpx.Headers({**auth_headers, **(headers or {})})
+            request_headers["Authorization"] = auth_headers["Authorization"]
             try:
-                response = await client.request(method.upper(), url, headers=headers)
+                response = await client.request(
+                    method.upper(), url, headers=request_headers, params=params
+                )
             except httpx.HTTPError as e:
                 raise AuthError from e
 

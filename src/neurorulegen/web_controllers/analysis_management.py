@@ -28,11 +28,18 @@ from neurorulegen.common.enums import RunStatus
 from neurorulegen.project_management.repository import (
     SQLAlchemyProjectRepository,
 )
+from neurorulegen.rule_management.analysis_services import (
+    RuleAnalysisError,
+    RuleAnalysisNotFoundError,
+    RuleAnalysisPermissionError,
+    RuleAnalysisService,
+)
 from neurorulegen.user_interface.rendering import render
 from neurorulegen.web_controllers.authentication_authorization import (
     get_current_activated_user,
 )
 from neurorulegen.web_controllers.project_management import (
+    get_rule_analysis_service,
     get_project_service,
     project_context,
 )
@@ -147,21 +154,59 @@ async def result(
 
 
 @router.post("/projects/{project_id}/rule-analyses")
-def run_rules(project_id: int):
-    return RedirectResponse(f"/projects/{project_id}/rule-analyses/1", status_code=303)
+async def run_rules(
+    project_id: int,
+    repository_ref: Annotated[str, Form()],
+    current_user: User = Depends(get_current_activated_user),  # noqa: B008
+    rule_analysis_service: RuleAnalysisService = Depends(get_rule_analysis_service),  # noqa: B008
+):
+    try:
+        analysis = await rule_analysis_service.request_scan(
+            project_id, current_user.id, repository_ref
+        )
+    except RuleAnalysisPermissionError as error:
+        raise HTTPException(status_code=403, detail=str(error)) from error
+    except RuleAnalysisNotFoundError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except RuleAnalysisError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    return RedirectResponse(
+        f"/projects/{project_id}/rule-analyses/{analysis.id}", status_code=303
+    )
 
 
 @router.get("/projects/{project_id}/rule-analyses/{run_id}")
-def rule_output(request: Request, project_id: int, run_id: int):
-    run = {"id": run_id, "title": f"Rule-based analysis #{run_id}", "status": "Completed"}
-    output = "[rule-12] src/service.py:4 — unsafe shell=True\n[rule-08] src/config.py:24 — avoid logging secrets\nCompleted. Found 2 issues."
+async def rule_output(
+    request: Request,
+    project_id: int,
+    run_id: int,
+    current_user: User = Depends(get_current_activated_user),  # noqa: B008
+    rule_analysis_service: RuleAnalysisService = Depends(get_rule_analysis_service),  # noqa: B008
+    project_service=Depends(get_project_service),  # noqa: B008
+):
+    try:
+        analysis = await rule_analysis_service.get_scan(
+            project_id, current_user.id, run_id
+        )
+    except RuleAnalysisPermissionError as error:
+        raise HTTPException(status_code=403, detail=str(error)) from error
+    except RuleAnalysisNotFoundError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    project = await project_service.get_project_details(project_id, current_user.id)
+    run = {
+        "id": analysis.id,
+        "title": f"Rule-based analysis #{analysis.id}",
+        "status": analysis.status.value.capitalize(),
+        "commit": analysis.repository_commit_hash,
+        "error": analysis.error_message,
+    }
     return render(
         request,
         "pages/analysis_management/rule_output.html",
         f"Rule-based analysis #{run_id}",
         run=run,
-        output=output,
-        **project_context(project_id),
+        output=analysis.execution_log,
+        **project_context(project_id, project, current_user),
     )
 
 

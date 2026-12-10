@@ -86,7 +86,7 @@ class RuleGeneration(Base):
             native_enum=False,
             create_constraint=True,
         ),
-        server_default=RunStatus.RUNNING.name,
+        server_default=RunStatus.PENDING.name,
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()

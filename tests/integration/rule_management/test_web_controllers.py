@@ -1,3 +1,8 @@
+from datetime import datetime, timezone
+
+from neurorulegen.common.enums import RunStatus
+from neurorulegen.rule_management.models import RepositoryRuleAnalysis
+
 PROJECT_ID = 401
 OWNER_ID = 301
 DEVELOPER_ID = 302
@@ -6,6 +11,53 @@ OUTSIDER_ID = 303
 
 def _same_origin_headers():
     return {"sec-fetch-site": "same-origin"}
+
+
+def test_project_runs_use_limit_offset_for_rule_list(rule_client, database):
+    client, _, _ = rule_client
+    _, session_factory = database
+    base_time = datetime.now(timezone.utc)
+    commit_hashes = [f"{number:010x}{'0' * 30}" for number in range(1, 6)]
+
+    async def seed_scans():
+        async with session_factory() as session:
+            session.add_all(
+                [
+                    RepositoryRuleAnalysis(
+                        project_id=PROJECT_ID,
+                        started_by_user_id=OWNER_ID,
+                        repository_commit_hash=commit_hash,
+                        status=RunStatus.PENDING,
+                        created_at=base_time,
+                    )
+                    for commit_hash in commit_hashes
+                ]
+            )
+            await session.commit()
+
+    client.portal.call(seed_scans)
+
+    overview = client.get(
+        f"/projects/{PROJECT_ID}",
+        params={"rule_page": 2, "rule_page_size": 2},
+    )
+    assert overview.status_code == 200
+    assert "Page 2 of 3" in overview.text
+    assert f"Commit {commit_hashes[2][:10]}" in overview.text
+    assert f"Commit {commit_hashes[1][:10]}" in overview.text
+    assert f"Commit {commit_hashes[3][:10]}" not in overview.text
+    assert 'data-rule-offset="2"' in overview.text
+    assert 'data-rule-limit="2"' in overview.text
+
+    refreshed_statuses = client.get(
+        f"/api/projects/{PROJECT_ID}/runs",
+        params={"rule_offset": 1, "rule_limit": 2},
+    )
+    assert refreshed_statuses.status_code == 200
+    assert [run["title"] for run in refreshed_statuses.json()["rule"]] == [
+        f"Commit {commit_hashes[3][:10]}",
+        f"Commit {commit_hashes[2][:10]}",
+    ]
 
 
 def test_developer_creates_draft_visible_to_project_members(rule_client):

@@ -5,6 +5,7 @@ import json
 import logging
 import multiprocessing
 import traceback
+from pathlib import Path
 from typing import Any
 
 from langchain_core.messages import HumanMessage
@@ -22,6 +23,18 @@ from neurorulegen.analysis_management.repository import (
 from neurorulegen.common.config import get_settings
 from neurorulegen.common.db import create_database
 from neurorulegen.github_integration.services import GitHubClient
+from neurorulegen.authentication_authorization.repository import (
+    SQLAlchemyAuthRepository,
+)
+from neurorulegen.authentication_authorization.services import GitHubOAuthService
+from neurorulegen.ai_agent_runtime.repo_source import GitHubCommitRepoSource
+from neurorulegen.ai_agent_runtime.sandbox.modal_session import ModalSandboxSession
+from neurorulegen.ai_agent_runtime.scan_runner import DeterministicScanRunner, RulePayload
+from neurorulegen.rule_management.models import RepositoryRuleAnalysis, RuleState
+from neurorulegen.rule_management.repository import (
+    SQLAlchemyRuleAnalysisRepository,
+    SQLAlchemyRuleRepository,
+)
 
 logger = logging.getLogger("ai_analysis_worker")
 
@@ -36,6 +49,16 @@ class AnalysisWorker:
         logger.info("Background Analysis Worker starting...")
 
         try:
+            try:
+                async with sessionmaker() as session:
+                    recovered_scans = await SQLAlchemyRuleAnalysisRepository(
+                        session
+                    ).recover_running()
+                    if recovered_scans:
+                        logger.info("Recovered %s interrupted rule scans.", recovered_scans)
+            except Exception:
+                logger.exception("Could not recover interrupted rule scans.")
+
             # Recover any tasks left RUNNING from a prior crash/restart
             try:
                 async with sessionmaker() as session:
@@ -48,23 +71,36 @@ class AnalysisWorker:
 
             async with AsyncPostgresSaver.from_conn_string(self.settings.postgres_dsn) as checkpointer:
                 await checkpointer.setup()
-                github_client = GitHubClient()
+                prefer_rule_scan = False
 
                 while not self.stop_event.is_set():
                     try:
                         task: AIAnalysis | None = None
-                        # Short session 1: Claim next pending task
-                        async with sessionmaker() as session:
-                            analysis_repo = SQLAlchemyAIAnalysisRepository(session)
-                            task = await analysis_repo.claim_next_pending()
-
+                        rule_task: RepositoryRuleAnalysis | None = None
+                        if prefer_rule_scan:
+                            async with sessionmaker() as session:
+                                rule_task = await SQLAlchemyRuleAnalysisRepository(
+                                    session
+                                ).claim_next_pending()
+                        if rule_task is None:
+                            async with sessionmaker() as session:
+                                task = await SQLAlchemyAIAnalysisRepository(
+                                    session
+                                ).claim_next_pending()
+                        if task is None and rule_task is None and not prefer_rule_scan:
+                            async with sessionmaker() as session:
+                                rule_task = await SQLAlchemyRuleAnalysisRepository(
+                                    session
+                                ).claim_next_pending()
+                        prefer_rule_scan = not prefer_rule_scan
                         if task is not None:
                             await self.process_analysis(
                                 task=task,
                                 sessionmaker=sessionmaker,
                                 checkpointer=checkpointer,
-                                github_client=github_client,
                             )
+                        elif rule_task is not None:
+                            await self.process_rule_analysis(rule_task, sessionmaker)
                     except Exception as e:
                         logger.error(f"Error in analysis worker poll loop: {e}\n{traceback.format_exc()}")
 
@@ -83,7 +119,6 @@ class AnalysisWorker:
         task: AIAnalysis,
         sessionmaker: Any,
         checkpointer: AsyncPostgresSaver,
-        github_client: GitHubClient,
     ) -> None:
         project_id = task.pull_request.project_id
         pr_number = task.pull_request.github_pr_number
@@ -96,29 +131,48 @@ class AnalysisWorker:
                     f"GitHub repository URL is missing for project #{project_id}."
                 )
 
-            # 1. Fetch PR details and diff
-            pr_data = await github_client.get_pull_request(repo_url, pr_number)
-            base_sha = pr_data.get("base", {}).get("sha", "")
-            head_sha = pr_data.get("head", {}).get("sha", "")
+            # 1. Fetch PR details and changed file content in a short session.
+            async with sessionmaker() as session:
+                github_client = GitHubClient(
+                    oauth_service=GitHubOAuthService(
+                        client_id=self.settings.github_client_id,
+                        client_secret=self.settings.github_client_secret,
+                        redirect_uri=self.settings.github_redirect_uri,
+                        auth_repository=SQLAlchemyAuthRepository(session),
+                        app_slug=self.settings.github_app_slug,
+                    )
+                )
+                user_id = task.started_by_user_id
+                pr_data = await github_client.get_pull_request(
+                    repo_url, pr_number, user_id=user_id
+                )
+                base_sha = pr_data.get("base", {}).get("sha", "")
+                head_sha = pr_data.get("head", {}).get("sha", "")
 
-            diff_text = task.diff
-            if not diff_text:
-                diff_text = await github_client.get_pull_request_diff(repo_url, pr_number)
+                diff_text = task.diff
+                if not diff_text:
+                    diff_text = await github_client.get_pull_request_diff(
+                        repo_url, pr_number, user_id=user_id
+                    )
 
-            # 2. Fetch changed files content (skipping deleted files)
-            pr_files = await github_client.get_pull_request_files(repo_url, pr_number)
-            project_files: dict[str, str] = {}
-            for f in pr_files:
-                filename = f.get("filename")
-                status = f.get("status", "")
-                if not filename or status == "removed":
-                    continue
-                try:
-                    ref = base_sha if status == "deleted" else head_sha
-                    content = await github_client.get_file_content(repo_url, filename, ref=ref)
-                    project_files[filename] = content
-                except Exception as ex:
-                    logger.warning(f"Could not fetch file {filename} at ref: {ex}")
+                # 2. Fetch changed files content (skipping deleted files)
+                pr_files = await github_client.get_pull_request_files(
+                    repo_url, pr_number, user_id=user_id
+                )
+                project_files: dict[str, str] = {}
+                for f in pr_files:
+                    filename = f.get("filename")
+                    status = f.get("status", "")
+                    if not filename or status == "removed":
+                        continue
+                    try:
+                        ref = base_sha if status == "deleted" else head_sha
+                        content = await github_client.get_file_content(
+                            repo_url, filename, ref=ref, user_id=user_id
+                        )
+                        project_files[filename] = content
+                    except Exception as ex:
+                        logger.warning(f"Could not fetch file {filename} at ref: {ex}")
 
             # 3. Short session 2: Load credentials, MCP, and Skills
             async with sessionmaker() as session:
@@ -275,6 +329,105 @@ class AnalysisWorker:
                 )
         except Exception as fin_err:
             logger.error(f"Failed to record final status for task #{task.id}: {fin_err}")
+
+    async def process_rule_analysis(
+        self, task: RepositoryRuleAnalysis, sessionmaker: Any
+    ) -> None:
+        log_lines: list[str] = []
+        try:
+            async with sessionmaker() as session:
+                analysis_repo = SQLAlchemyRuleAnalysisRepository(session)
+                task = await analysis_repo.get_by_id(task.id)
+                if task is None:
+                    raise ValueError(f"Rule analysis #{task.id} no longer exists.")
+                if not task.project.github_repo_url:
+                    raise ValueError("Project has no connected GitHub repository.")
+                owner, repo_name = GitHubClient.parse_repo_string(
+                    task.project.github_repo_url
+                )
+                github_client = GitHubClient(
+                    oauth_service=GitHubOAuthService(
+                        client_id=self.settings.github_client_id,
+                        client_secret=self.settings.github_client_secret,
+                        redirect_uri=self.settings.github_redirect_uri,
+                        auth_repository=SQLAlchemyAuthRepository(session),
+                        app_slug=self.settings.github_app_slug,
+                    )
+                )
+                rules = await SQLAlchemyRuleRepository(session).list_by_project(
+                    task.project_id, state=RuleState.ENABLED, limit=100000
+                )
+                if not rules:
+                    log_lines.append("No enabled deterministic rules for this project.")
+                else:
+                    runner = DeterministicScanRunner(
+                        sandbox_factory=lambda: ModalSandboxSession(
+                            app_name=self.settings.modal_app_name,
+                            sandbox_timeout=self.settings.modal_sandbox_timeout_seconds,
+                            idle_timeout=self.settings.modal_sandbox_idle_timeout_seconds,
+                            token_id=(
+                                self.settings.modal_token_id.get_secret_value()
+                                if self.settings.modal_token_id
+                                else None
+                            ),
+                            token_secret=(
+                                self.settings.modal_token_secret.get_secret_value()
+                                if self.settings.modal_token_secret
+                                else None
+                            ),
+                        ),
+                        sdk_source_dir=(
+                            Path(__file__).parent / "rule_analysis_engine"
+                        ),
+                        command_timeout_seconds=self.settings.rule_execution_timeout_seconds,
+                    )
+                    results = await runner.run_scan(
+                        GitHubCommitRepoSource(
+                            github_client=github_client,
+                            repo_owner=owner,
+                            repo_name=repo_name,
+                            commit_sha=task.repository_commit_hash,
+                            user_id=task.started_by_user_id,
+                        ),
+                        [
+                            RulePayload(rule.id, rule.name, rule.code)
+                            for rule in rules
+                        ],
+                    )
+                    for result in results:
+                        if result.error:
+                            log_lines.append(
+                                f"[{result.rule_name}] FAILED: {result.error}"
+                            )
+                        else:
+                            for finding in result.findings:
+                                log_lines.append(
+                                    f"[{result.rule_name}] "
+                                    f"{finding.get('file', '?')}:"
+                                    f"{finding.get('line', '?')} — "
+                                    f"{finding.get('message', '')}"
+                                )
+                            log_lines.append(
+                                f"[{result.rule_name}] "
+                                f"{len(result.findings)} finding(s)"
+                            )
+                failed = any(" FAILED:" in line for line in log_lines)
+                await analysis_repo.update_result(
+                    task.id,
+                    RunStatus.FAILED if failed else RunStatus.COMPLETED,
+                    "\n".join(log_lines),
+                    "One or more rules failed to execute." if failed else None,
+                )
+        except Exception as error:
+            logger.exception("Deterministic analysis #%s failed.", task.id)
+            async with sessionmaker() as session:
+                analysis_repo = SQLAlchemyRuleAnalysisRepository(session)
+                await analysis_repo.update_result(
+                    task.id,
+                    RunStatus.FAILED,
+                    "\n".join(log_lines),
+                    "Unexpected error",
+                )
 
 
 def worker_process_main(stop_event) -> None:

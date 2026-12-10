@@ -1,6 +1,12 @@
 import { request } from './api.js';
 document.getElementById('refresh-runs')?.addEventListener('click', async (event) => {
-  const result = await request(event.currentTarget.dataset.url);
+  const button = event.currentTarget;
+  const url = new URL(button.dataset.url, window.location.origin);
+  url.searchParams.set('ai_offset', button.dataset.aiOffset);
+  url.searchParams.set('ai_limit', button.dataset.aiLimit);
+  url.searchParams.set('rule_offset', button.dataset.ruleOffset);
+  url.searchParams.set('rule_limit', button.dataset.ruleLimit);
+  const result = await request(url);
   if (!result) return;
   // Keep each independently paginated list in place; change only visible statuses.
   document.querySelectorAll('[data-run-id]').forEach((badge) => {

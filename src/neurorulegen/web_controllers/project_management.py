@@ -3,7 +3,7 @@
 from typing import Annotated, Any
 from urllib.parse import quote_plus
 
-from fastapi import APIRouter, Depends, Form, HTTPException, Request
+from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -40,6 +40,8 @@ from neurorulegen.project_management.services import (
     ProjectPermissionDeniedError,
     ProjectValidationError,
 )
+from neurorulegen.rule_management.analysis_services import RuleAnalysisService
+from neurorulegen.rule_management.repository import SQLAlchemyRuleAnalysisRepository
 from neurorulegen.user_interface.rendering import pagination_context, render
 from neurorulegen.web_controllers.authentication_authorization import (
     get_auth_repository,
@@ -51,17 +53,10 @@ from neurorulegen.web_controllers.authentication_authorization import (
 
 router = APIRouter()
 
-# Preserved rule and generation runs until their tables are integrated
-runs = {
-    "rule": [
-        {"id": i, "title": f"Analysis #{83 + i}", "status": "Completed"}
-        for i in range(1, 7)
-    ],
-    "generation": [
+_generation_runs = [
         {"id": i, "title": f"Generation #{103 + i} · shell=True", "status": "Completed"}
         for i in range(1, 7)
-    ],
-}
+]
 
 
 def get_project_repository(
@@ -74,6 +69,17 @@ def get_github_client(
     oauth_service: GitHubOAuthService = Depends(get_github_oauth_service),  # noqa: B008
 ) -> GitHubClient:
     return GitHubClient(oauth_service=oauth_service)
+
+
+def get_rule_analysis_service(
+    db: AsyncSession = Depends(get_db_session),  # noqa: B008
+    github_client: GitHubClient = Depends(get_github_client),  # noqa: B008
+) -> RuleAnalysisService:
+    return RuleAnalysisService(
+        analysis_repository=SQLAlchemyRuleAnalysisRepository(db),
+        project_repository=SQLAlchemyProjectRepository(db),
+        github_client=github_client,
+    )
 
 
 def get_project_service(
@@ -226,6 +232,7 @@ async def overview(
     current_user: User = Depends(get_current_activated_user),  # noqa: B008
     project_service: ProjectManagementService = Depends(get_project_service),  # noqa: B008
     analysis_service: AnalysisManagementService = Depends(get_analysis_service),  # noqa: B008
+    rule_analysis_service: RuleAnalysisService = Depends(get_rule_analysis_service),  # noqa: B008
 ):
     try:
         project = await project_service.get_project_details(project_id, current_user.id)
@@ -256,19 +263,32 @@ async def overview(
         }
         for analysis in ai_analyses
     ]
+    rule_count = await rule_analysis_service.count_scans(project_id, current_user.id)
+    rule_page = pagination_context(request, rule_count, "rule_page", page_size=3)
+    rule_analyses = await rule_analysis_service.list_scans(
+        project_id,
+        current_user.id,
+        offset=(rule_page["page"] - 1) * rule_page["page_size"],
+        limit=rule_page["page_size"],
+    )
+    rule_rows = [
+        {
+            "id": analysis.id,
+            "title": f"Commit {analysis.repository_commit_hash[:10]}",
+            "status": analysis.status.value.capitalize(),
+        }
+        for analysis in rule_analyses
+    ]
 
-    rows_by_kind = {
-        "ai": ai_rows,
-        "rule": runs["rule"],
-        "generation": runs["generation"],
-    }
+    rows_by_kind = {"ai": ai_rows, "rule": rule_rows, "generation": _generation_runs}
+    pagers = {"ai": ai_page, "rule": rule_page}
     lists = []
     for kind, rows in rows_by_kind.items():
-        pager = pagination_context(request, len(rows), f"{kind}_page", page_size=3)
-        if kind == "ai":
-            pager = ai_page
+        if kind in pagers:
+            pager = pagers[kind]
             page_rows = rows
         else:
+            pager = pagination_context(request, len(rows), f"{kind}_page", page_size=3)
             page_rows = rows[
                 (pager["page"] - 1) * pager["page_size"] : pager["page"]
                 * pager["page_size"]
@@ -292,6 +312,12 @@ async def overview(
         "pages/project_management/overview.html",
         "Project overview",
         lists=lists,
+        run_status_pagination={
+            "ai_offset": (ai_page["page"] - 1) * ai_page["page_size"],
+            "ai_limit": ai_page["page_size"],
+            "rule_offset": (rule_page["page"] - 1) * rule_page["page_size"],
+            "rule_limit": rule_page["page_size"],
+        },
         notification=request.query_params.get("notice", ""),
         notification_type=request.query_params.get("notice_type", "info"),
         **ctx,
@@ -427,13 +453,19 @@ async def leave(
 @router.get("/api/projects/{project_id}/runs")
 async def statuses(
     project_id: int,
+    ai_offset: int = Query(default=0, ge=0),
+    ai_limit: int = Query(default=3, ge=1, le=100),
+    rule_offset: int = Query(default=0, ge=0),
+    rule_limit: int = Query(default=3, ge=1, le=100),
     current_user: User = Depends(get_current_activated_user),  # noqa: B008
     analysis_service: AnalysisManagementService = Depends(get_analysis_service),  # noqa: B008
+    rule_analysis_service: RuleAnalysisService = Depends(get_rule_analysis_service),  # noqa: B008
 ):
     ai_analyses = await analysis_service.list_project_analyses(
         project_id,
         current_user.id,
-        limit=100,
+        offset=ai_offset,
+        limit=ai_limit,
     )
     return {
         "ai": [
@@ -446,6 +478,18 @@ async def statuses(
             }
             for analysis in ai_analyses
         ],
-        "rule": runs["rule"],
-        "generation": runs["generation"],
+        "rule": [
+            {
+                "id": analysis.id,
+                "title": f"Commit {analysis.repository_commit_hash[:10]}",
+                "status": analysis.status.value.capitalize(),
+            }
+            for analysis in await rule_analysis_service.list_scans(
+                project_id,
+                current_user.id,
+                offset=rule_offset,
+                limit=rule_limit,
+            )
+        ],
+        "generation": _generation_runs,
     }

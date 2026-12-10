@@ -248,7 +248,7 @@ class SQLAlchemyAIAnalysisRepository(AIAnalysisRepository):
                 selectinload(AIAnalysis.started_by_user),
             )
             .where(PullRequest.project_id == project_id)
-            .order_by(desc(AIAnalysis.created_at))
+            .order_by(desc(AIAnalysis.created_at), desc(AIAnalysis.id))
             .offset(offset)
             .limit(limit)
         )

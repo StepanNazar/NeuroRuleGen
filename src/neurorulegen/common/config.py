@@ -1,5 +1,6 @@
 from functools import lru_cache
 
+from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy import URL
 
@@ -32,6 +33,12 @@ class Settings(BaseSettings):
     max_login_attempts_per_ip: int
     max_login_attempts_per_email: int
     max_login_attempts_time_window_minutes: int
+    modal_app_name: str = "neurorulegen-sandbox"
+    modal_token_id: SecretStr | None = None
+    modal_token_secret: SecretStr | None = None
+    modal_sandbox_timeout_seconds: int = 300
+    modal_sandbox_idle_timeout_seconds: int = 60
+    rule_execution_timeout_seconds: int = 60
 
     @property
     def database_url(self) -> URL:

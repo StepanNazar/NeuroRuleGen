@@ -3,7 +3,19 @@
 {% block heading_actions %}
   <div class="d-flex flex-wrap align-items-center gap-2">
     <a class="btn btn-primary" href="/projects/{{ project.id }}/analyses/new">New AI analysis</a>
-    <form method="post" action="/projects/{{ project.id }}/rule-analyses">
+    <form
+      method="post"
+      action="/projects/{{ project.id }}/rule-analyses"
+      class="d-flex gap-2"
+    >
+      <label class="visually-hidden" for="repository-ref">Commit SHA or branch</label>
+      <input
+        class="form-control"
+        id="repository-ref"
+        name="repository_ref"
+        placeholder="Commit SHA or branch"
+        required
+      />
       <button class="btn btn-primary">Run rule-based analysis</button>
     </form>
   </div>
@@ -14,6 +26,10 @@
       class="btn btn-sm btn-secondary"
       id="refresh-runs"
       data-url="/api/projects/{{ project.id }}/runs"
+      data-ai-offset="{{ run_status_pagination.ai_offset }}"
+      data-ai-limit="{{ run_status_pagination.ai_limit }}"
+      data-rule-offset="{{ run_status_pagination.rule_offset }}"
+      data-rule-limit="{{ run_status_pagination.rule_limit }}"
     >
       Refresh statuses
     </button>

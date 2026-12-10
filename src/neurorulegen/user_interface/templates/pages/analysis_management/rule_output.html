@@ -9,6 +9,8 @@
       >{{ run.status|default('Completed') }}
     </span>
   </p>
+  <p>Commit: <code>{{ run.commit }}</code></p>
+  {% if run.error %}<div class="alert alert-danger">{{ run.error }}</div>{% endif %}
   <label class="form-label" for="rule-output">Rule output</label
   ><textarea class="form-control font-monospace small" id="rule-output" rows="18" readonly>
 {{ output }}</textarea>

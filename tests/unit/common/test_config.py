@@ -1,4 +1,5 @@
 from neurorulegen.common.config import Settings
+from pydantic import SecretStr
 
 
 def test_database_url_uses_configured_postgres_connection(test_settings):
@@ -48,3 +49,15 @@ def test_settings_copy_can_disable_secure_cookies(test_settings):
     settings = test_settings.model_copy(update={"cookies_secure": False})
 
     assert settings.cookies_secure is False
+
+
+def test_modal_credentials_are_masked_in_settings_repr(test_settings):
+    settings = test_settings.model_copy(
+        update={
+            "modal_token_id": SecretStr("ak-sensitive"),
+            "modal_token_secret": SecretStr("as-sensitive"),
+        }
+    )
+
+    assert "ak-sensitive" not in repr(settings)
+    assert "as-sensitive" not in repr(settings)

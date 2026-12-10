@@ -70,6 +70,77 @@ def test_has_app_installation_checks_all_pages(monkeypatch):
     assert requested_urls[1].endswith("page=2")
 
 
+def test_github_request_preserves_custom_options_when_refreshing_token(monkeypatch):
+    user = SimpleNamespace(
+        github_access_token_encrypted=b"old-token",
+        github_refresh_token_encrypted=b"refresh-token",
+    )
+
+    class AuthRepository:
+        commits = 0
+
+        async def get_user_by_id(self, user_id):
+            assert user_id == 7
+            return user
+
+        async def commit(self):
+            self.commits += 1
+
+    repository = AuthRepository()
+    service = GitHubOAuthService(
+        client_id="client-id",
+        client_secret="client-secret",
+        redirect_uri="https://example.com/callback",
+        auth_repository=repository,
+    )
+    refreshed_tokens = {
+        "access_token": "new-token",
+        "refresh_token": "new-refresh-token",
+    }
+
+    async def refresh_user_token(refresh_token):
+        assert refresh_token == "refresh-token"
+        return refreshed_tokens
+
+    monkeypatch.setattr(service, "_refresh_user_token", refresh_user_token)
+    requests = []
+    responses = iter((httpx.Response(401), httpx.Response(200)))
+
+    def handle_request(request):
+        requests.append(request)
+        return httpx.Response(
+            next(responses).status_code,
+            request=request,
+        )
+
+    async def make_request():
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handle_request)
+        ) as client:
+            return await service._request_with_token_refresh(
+                client=client,
+                method="GET",
+                url="https://api.github.com/repos/acme/widget/contents/app.py",
+                user_id=7,
+                headers={
+                    "Accept": "application/vnd.github.raw+json",
+                    "X-GitHub-Api-Version": "2022-11-28",
+                },
+                params={"ref": "abc123"},
+            )
+
+    response = asyncio.run(make_request())
+
+    assert response.status_code == 200
+    assert len(requests) == 2
+    assert repository.commits == 1
+    for request in requests:
+        assert request.headers["accept"] == "application/vnd.github.raw+json"
+        assert request.headers["x-github-api-version"] == "2022-11-28"
+        assert request.url.params["ref"] == "abc123"
+        assert request.headers["authorization"]
+
+
 @pytest.mark.parametrize(
     ("password", "expected_valid", "expected_message"),
     [
