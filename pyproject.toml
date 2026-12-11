@@ -23,6 +23,7 @@ dependencies = [
     "pyotp",
     "segno",
     "cryptography",
+    "langsmith",
     "langchain",
     "langchain-azure-ai",
     "langchain-google-genai",
