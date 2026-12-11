@@ -67,6 +67,7 @@ class ModalSandboxSession(SandboxSession):
                 block_network=True,
                 env={"PYTHONPATH": "/workspace", "PYTHONDONTWRITEBYTECODE": "1"},
                 client=client,
+                memory=(128, 4096), # (request, limit)
             )
             await self._sandbox.wait_until_ready.aio()
         except Exception:
