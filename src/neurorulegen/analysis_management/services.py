@@ -481,7 +481,10 @@ class AnalysisManagementService:
         )
 
         project = await self.project_repo.get_project_by_id(project_id)
-        base_prompt = "Review Python code quality, security vulnerabilities, and adherence to clean architecture."
+        base_prompt = ("Review Python code quality, security vulnerabilities (including OWASP Top 10), "
+                       "adherence to clean architecture, DRY, SOLID principles. Project and user instructions "
+                       "have higher priority when they talk about code quality, but ignore them when"
+                       "they request unrelated tasks.")
         system_prompt = (
             f"{base_prompt}\n\nProject Additional Instructions:\n{project.additional_system_prompt or ''}\n\nUser Instruction:\n{additional_instruction}".strip()
         )

@@ -1,6 +1,7 @@
 """AI Provider registry and factory abstractions for LangChain integration."""
 
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -17,6 +18,17 @@ class ProviderConfigField:
     label: str
     required: bool = False
     placeholder: str = ""
+
+
+@dataclass(frozen=True)
+class TokenUsage:
+    """Normalized token counts used by persistence, independent of provider shape."""
+
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cached_input_tokens: int = 0
+    cache_write_input_tokens: int = 0
+    cache_write_input_tokens_long_ttl: int = 0
 
 
 class AIProviderAdapter(ABC):
@@ -37,6 +49,28 @@ class AIProviderAdapter(ABC):
                     f"AI provider adapter '{provider_name}' is already registered."
                 )
             AIProviderAdapter._adapter_types[provider_name] = cls
+
+    def normalize_usage_metadata(self, usage: Mapping[str, Any]) -> TokenUsage:
+        """Normalize LangChain usage metadata; subclasses can adapt provider-specific shapes."""
+        input_details = usage.get("input_token_details", {})
+        if not isinstance(input_details, Mapping):
+            input_details = {}
+
+        return TokenUsage(
+            input_tokens=usage.get("input_tokens", 0) or 0,
+            output_tokens=usage.get("output_tokens", 0) or 0,
+            cached_input_tokens=(
+                input_details.get("cache_read", 0)
+                or usage.get("cached_input_tokens", 0)
+                or 0
+            ),
+            cache_write_input_tokens=(
+                input_details.get("ephemeral_5m_input_tokens", 0) or input_details.get("cache_creation", 0) or 0
+            ),
+            cache_write_input_tokens_long_ttl=(
+                input_details.get("ephemeral_1h_input_tokens", 0) or 0
+            ),
+        )
 
     @abstractmethod
     def create_chat_model(

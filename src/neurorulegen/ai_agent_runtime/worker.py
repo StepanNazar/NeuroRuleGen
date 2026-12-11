@@ -12,6 +12,7 @@ from langchain_core.messages import HumanMessage
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
 from neurorulegen.ai_agent_runtime.agent import build_pr_analysis_agent
+from neurorulegen.ai_configuration.providers import AIProviderRegistry
 from neurorulegen.ai_configuration.repository import (
     SQLAlchemyAIConfigurationRepository,
 )
@@ -304,11 +305,24 @@ class AnalysisWorker:
         # 5. Short session 3: Safely persist token metrics, metadata, and status
         try:
             usage_by_model = token_handler.usage_metadata or {}
-            input_tokens = sum(u.get("input_tokens", 0) for u in usage_by_model.values())
-            output_tokens = sum(u.get("output_tokens", 0) for u in usage_by_model.values())
+            usage_adapter = AIProviderRegistry.get_adapter(
+                task.model.provider.name
+            )
+            normalized_usage = [
+                usage_adapter.normalize_usage_metadata(usage)
+                for usage in usage_by_model.values()
+            ]
+            input_tokens = sum(usage.input_tokens for usage in normalized_usage)
+            output_tokens = sum(usage.output_tokens for usage in normalized_usage)
             cached_tokens = sum(
-                u.get("input_token_details", {}).get("cache_read", 0) or u.get("cached_input_tokens", 0)
-                for u in usage_by_model.values()
+                usage.cached_input_tokens for usage in normalized_usage
+            )
+            cache_write_tokens = sum(
+                usage.cache_write_input_tokens for usage in normalized_usage
+            )
+            cache_write_tokens_long_ttl = sum(
+                usage.cache_write_input_tokens_long_ttl
+                for usage in normalized_usage
             )
 
             async with sessionmaker() as session:
@@ -318,6 +332,8 @@ class AnalysisWorker:
                     input_tokens=input_tokens,
                     output_tokens=output_tokens,
                     cached_input_tokens=cached_tokens,
+                    cache_write_input_tokens=cache_write_tokens,
+                    cache_write_input_tokens_long_ttl=cache_write_tokens_long_ttl,
                 )
                 await analysis_repo.update_status_and_metadata(
                     analysis_id=task.id,

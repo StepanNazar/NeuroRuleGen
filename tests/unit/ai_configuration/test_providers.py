@@ -29,3 +29,45 @@ def test_gemini_adapter_passes_model_and_project_key(monkeypatch):
         "model": "gemini-3.1-pro-preview",
         "api_key": "project-key",
     }
+
+
+def test_adapter_normalizes_common_and_explicit_ttl_usage():
+    adapter = providers.AIProviderRegistry.get_adapter("google_gemini")
+
+    usage = adapter.normalize_usage_metadata(
+        {
+            "input_tokens": 120,
+            "output_tokens": 30,
+            "input_token_details": {
+                "cache_read": 20,
+                "ephemeral_5m_input_tokens": 8,
+                "ephemeral_1h_input_tokens": 12,
+            },
+        }
+    )
+
+    assert usage == providers.TokenUsage(
+        input_tokens=120,
+        output_tokens=30,
+        cached_input_tokens=20,
+        cache_write_input_tokens=8,
+        cache_write_input_tokens_long_ttl=12,
+    )
+
+
+def test_adapter_doesnt_omit_generic_cache_write_without_known_ttl():
+    adapter = providers.AIProviderRegistry.get_adapter("azure_ai_foundry")
+
+    usage = adapter.normalize_usage_metadata(
+        {
+            "input_tokens": 100,
+            "input_token_details": {
+                "cache_read": 15,
+                "cache_creation": 25,
+            },
+        }
+    )
+
+    assert usage.cached_input_tokens == 15
+    assert usage.cache_write_input_tokens == 25
+    assert usage.cache_write_input_tokens_long_ttl == 0

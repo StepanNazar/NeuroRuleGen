@@ -33,6 +33,7 @@ def test_process_analysis_uses_starter_oauth_and_closes_session_before_agent(
     sessionmaker = FakeSessionFactory()
     request_user_ids = []
     project_files = {}
+    persisted_usage = {}
 
     class FakeGitHubClient:
         def __init__(self, oauth_service):
@@ -83,7 +84,7 @@ def test_process_analysis_uses_starter_oauth_and_closes_session_before_agent(
             pass
 
         async def update_token_usage(self, **kwargs):
-            pass
+            persisted_usage.update(kwargs)
 
         async def update_status_and_metadata(self, **kwargs):
             pass
@@ -95,7 +96,19 @@ def test_process_analysis_uses_starter_oauth_and_closes_session_before_agent(
     async def build_agent(**kwargs):
         assert sessionmaker.active_sessions == 0
         project_files.update(kwargs["project_files"])
-        return FakeAgent(), SimpleNamespace(usage_metadata={}), None
+        return FakeAgent(), SimpleNamespace(
+            usage_metadata={
+                "gemini-model": {
+                    "input_tokens": 100,
+                    "output_tokens": 20,
+                    "input_token_details": {
+                        "cache_read": 5,
+                        "ephemeral_5m_input_tokens": 3,
+                        "ephemeral_1h_input_tokens": 2,
+                    },
+                }
+            }
+        ), None
 
     monkeypatch.setattr(worker_module, "GitHubClient", FakeGitHubClient)
     monkeypatch.setattr(
@@ -128,7 +141,7 @@ def test_process_analysis_uses_starter_oauth_and_closes_session_before_agent(
         diff=None,
         model=SimpleNamespace(
             provider_id=2,
-            provider=SimpleNamespace(name="provider"),
+            provider=SimpleNamespace(name="google_gemini"),
             model_identifier="model",
         ),
         system_prompt="Analyze the diff",
@@ -149,3 +162,11 @@ def test_process_analysis_uses_starter_oauth_and_closes_session_before_agent(
     assert request_user_ids == [42, 42, 42, 42]
     assert project_files == {"src/app.py": "print('private')"}
     assert sessionmaker.active_sessions == 0
+    assert persisted_usage == {
+        "analysis_id": 5,
+        "input_tokens": 100,
+        "output_tokens": 20,
+        "cached_input_tokens": 5,
+        "cache_write_input_tokens": 3,
+        "cache_write_input_tokens_long_ttl": 2,
+    }
