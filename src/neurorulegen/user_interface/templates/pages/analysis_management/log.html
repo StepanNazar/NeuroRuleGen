@@ -1,10 +1,12 @@
 {% extends 'layouts/project.html' %}
 {% block heading_actions %}
-  <a
-    class="btn btn-primary"
-    href="/projects/{{ project.id }}/{{ 'rules/' ~ (run.rule_id|default(1)) if generation else 'analyses/' ~ run_id }}"
-    >{{ 'Open created Draft' if generation else 'Open result' }}
-  </a>
+  {% if not generation or run.rule_id %}
+    <a
+      class="btn btn-primary"
+      href="/projects/{{ project.id }}/{{ 'rules/' ~ run.rule_id if generation else 'analyses/' ~ run_id }}"
+      >{{ 'Open created Draft' if generation else 'Open result' }}
+    </a>
+  {% endif %}
 {% endblock %}
 {% block page_content %}
   <section class="card mb-4">
@@ -26,6 +28,8 @@
           {{ '{:,}'.format(run.total_tokens|default(0)) }}
         </dd>
         {% if generation %}
+          <dt class="col-12 col-md-4 text-body-secondary">Rule name</dt>
+          <dd class="col-12 col-md-8 text-break">{{ run.rule_name }}</dd>
           <dt class="col-12 col-md-4 text-body-secondary">Mode / iteration limit</dt>
           <dd class="col-12 col-md-8 text-break">
             {{ run.mode|default('Iterative') }}{% if run.mode != 'Simple' and run.iterations %}
@@ -50,6 +54,13 @@
       </p>
       <pre class="p-3 border rounded bg-body-tertiary text-break overflow-auto mb-0">
 {{ instruction }}</pre>
+      {% if generation and run.error %}
+        <p class="alert alert-danger mt-3 mb-0">{{ run.error }}</p>
+      {% elif generation and run.status in ['Pending', 'Running'] %}
+        <p class="alert alert-info mt-3 mb-0">
+          Generation is still running. Refresh this page to see its latest status.
+        </p>
+      {% endif %}
     </div>
   </section>
   {% if original %}
@@ -66,6 +77,8 @@
       </p>
     {% endif %}
   {% endif %}
-  {% include 'components/run_timeline.html' %}
+  {% if not generation %}
+    {% include 'components/run_timeline.html' %}
+  {% endif %}
 {% endblock %}
 {% block page_scripts %}{{ vite_assets('js/run_log.js') }}{% endblock %}

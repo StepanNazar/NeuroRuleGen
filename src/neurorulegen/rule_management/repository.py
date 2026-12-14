@@ -7,10 +7,13 @@ from sqlalchemy import desc, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from neurorulegen.ai_configuration.models import AIModel
 from neurorulegen.common.enums import RunStatus
 from neurorulegen.rule_management.models import (
     DeterministicRule,
+    GenerationMode,
     RepositoryRuleAnalysis,
+    RuleGeneration,
     RuleState,
 )
 
@@ -94,6 +97,157 @@ class RuleAnalysisRepository(ABC):
 
     @abstractmethod
     async def recover_running(self) -> int: ...
+
+
+class RuleGenerationRepository(ABC):
+    @abstractmethod
+    async def create(
+        self,
+        project_id: int,
+        started_by_user_id: int,
+        model_id: int,
+        rule_name: str,
+        initial_instruction: str,
+        mode: GenerationMode,
+        iteration_count: int | None,
+        langgraph_thread_id: str,
+    ) -> RuleGeneration: ...
+
+    @abstractmethod
+    async def claim_next_pending(self) -> RuleGeneration | None: ...
+
+    @abstractmethod
+    async def get_by_project_and_id(
+        self, project_id: int, generation_id: int
+    ) -> RuleGeneration | None: ...
+
+    @abstractmethod
+    async def list_by_project(
+        self, project_id: int, offset: int = 0, limit: int = 10
+    ) -> Sequence[RuleGeneration]: ...
+
+    @abstractmethod
+    async def count_by_project(self, project_id: int) -> int: ...
+
+    @abstractmethod
+    async def recover_running(self) -> int: ...
+
+    @abstractmethod
+    async def commit(self) -> None: ...
+
+
+class SQLAlchemyRuleGenerationRepository(RuleGenerationRepository):
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def create(
+        self,
+        project_id: int,
+        started_by_user_id: int,
+        model_id: int,
+        rule_name: str,
+        initial_instruction: str,
+        mode: GenerationMode,
+        iteration_count: int | None,
+        langgraph_thread_id: str,
+    ) -> RuleGeneration:
+        generation = RuleGeneration(
+            project_id=project_id,
+            started_by_user_id=started_by_user_id,
+            model_id=model_id,
+            rule_name=rule_name,
+            initial_instruction=initial_instruction,
+            mode=mode,
+            iteration_count=iteration_count,
+            langgraph_thread_id=langgraph_thread_id,
+            status=RunStatus.PENDING,
+        )
+        self._session.add(generation)
+        await self._session.flush()
+        return generation
+
+    async def claim_next_pending(self) -> RuleGeneration | None:
+        pending_id = (
+            select(RuleGeneration.id)
+            .where(RuleGeneration.status == RunStatus.PENDING)
+            .order_by(RuleGeneration.created_at.asc(), RuleGeneration.id.asc())
+            .limit(1)
+            .with_for_update(skip_locked=True)
+            .scalar_subquery()
+        )
+        result = await self._session.execute(
+            update(RuleGeneration)
+            .where(RuleGeneration.id == pending_id)
+            .values(status=RunStatus.RUNNING)
+            .returning(RuleGeneration.id)
+        )
+        generation_id = result.scalar_one_or_none()
+        if generation_id is None:
+            return None
+        await self._session.commit()
+        return await self.get_by_project_and_id_for_worker(generation_id)
+
+    async def get_by_project_and_id(
+        self, project_id: int, generation_id: int
+    ) -> RuleGeneration | None:
+        return await self._load_generation(
+            RuleGeneration.project_id == project_id,
+            RuleGeneration.id == generation_id,
+        )
+
+    async def list_by_project(
+        self, project_id: int, offset: int = 0, limit: int = 10
+    ) -> Sequence[RuleGeneration]:
+        result = await self._session.execute(
+            select(RuleGeneration)
+            .options(
+                selectinload(RuleGeneration.model).selectinload(AIModel.provider),
+                selectinload(RuleGeneration.generated_rule),
+            )
+            .where(RuleGeneration.project_id == project_id)
+            .order_by(desc(RuleGeneration.created_at), desc(RuleGeneration.id))
+            .offset(offset)
+            .limit(limit)
+        )
+        return result.scalars().all()
+
+    async def count_by_project(self, project_id: int) -> int:
+        result = await self._session.execute(
+            select(func.count(RuleGeneration.id)).where(
+                RuleGeneration.project_id == project_id
+            )
+        )
+        return result.scalar_one()
+
+    async def get_by_project_and_id_for_worker(
+        self, generation_id: int
+    ) -> RuleGeneration | None:
+        return await self._load_generation(RuleGeneration.id == generation_id)
+
+    async def _load_generation(self, *conditions) -> RuleGeneration | None:
+        result = await self._session.execute(
+            select(RuleGeneration)
+            .options(
+                selectinload(RuleGeneration.project),
+                selectinload(RuleGeneration.model).selectinload(AIModel.provider),
+                selectinload(RuleGeneration.started_by_user),
+                selectinload(RuleGeneration.generated_rule),
+            )
+            .where(*conditions)
+        )
+        return result.scalars().first()
+
+    async def recover_running(self) -> int:
+        result = await self._session.execute(
+            update(RuleGeneration)
+            .where(RuleGeneration.status == RunStatus.RUNNING)
+            .values(status=RunStatus.FAILED)
+        )
+        await self._session.commit()
+        return result.rowcount or 0
+
+    async def commit(self) -> None:
+        await self._session.commit()
 
 
 class SQLAlchemyRuleAnalysisRepository(RuleAnalysisRepository):

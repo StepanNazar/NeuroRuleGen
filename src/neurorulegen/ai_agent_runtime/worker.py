@@ -8,6 +8,7 @@ import traceback
 from pathlib import Path
 from typing import Any
 
+from langchain_core.callbacks import UsageMetadataCallbackHandler
 from langchain_core.messages import HumanMessage
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
@@ -31,9 +32,21 @@ from neurorulegen.authentication_authorization.services import GitHubOAuthServic
 from neurorulegen.ai_agent_runtime.repo_source import GitHubCommitRepoSource
 from neurorulegen.ai_agent_runtime.sandbox.modal_session import ModalSandboxSession
 from neurorulegen.ai_agent_runtime.scan_runner import DeterministicScanRunner, RulePayload
-from neurorulegen.rule_management.models import RepositoryRuleAnalysis, RuleState
+from neurorulegen.ai_agent_runtime.rule_generation import (
+    generate_iterative_rule,
+    generate_multi_agent_rule,
+    generate_simple_rule,
+    load_sdk_files,
+)
+from neurorulegen.rule_management.models import (
+    GenerationMode,
+    RepositoryRuleAnalysis,
+    RuleGeneration,
+    RuleState,
+)
 from neurorulegen.rule_management.repository import (
     SQLAlchemyRuleAnalysisRepository,
+    SQLAlchemyRuleGenerationRepository,
     SQLAlchemyRuleRepository,
 )
 
@@ -60,6 +73,19 @@ class AnalysisWorker:
             except Exception:
                 logger.exception("Could not recover interrupted rule scans.")
 
+            try:
+                async with sessionmaker() as session:
+                    recovered_generations = await SQLAlchemyRuleGenerationRepository(
+                        session
+                    ).recover_running()
+                    if recovered_generations:
+                        logger.info(
+                            "Recovered %s interrupted rule generations.",
+                            recovered_generations,
+                        )
+            except Exception:
+                logger.exception("Could not recover interrupted rule generations.")
+
             # Recover any tasks left RUNNING from a prior crash/restart
             try:
                 async with sessionmaker() as session:
@@ -73,28 +99,54 @@ class AnalysisWorker:
             async with AsyncPostgresSaver.from_conn_string(self.settings.postgres_dsn) as checkpointer:
                 await checkpointer.setup()
                 prefer_rule_scan = False
+                prefer_generation = False
 
                 while not self.stop_event.is_set():
                     try:
                         task: AIAnalysis | None = None
                         rule_task: RepositoryRuleAnalysis | None = None
-                        if prefer_rule_scan:
+                        generation_task: RuleGeneration | None = None
+                        if prefer_generation:
+                            async with sessionmaker() as session:
+                                generation_task = await SQLAlchemyRuleGenerationRepository(
+                                    session
+                                ).claim_next_pending()
+                        if generation_task is None and prefer_rule_scan:
                             async with sessionmaker() as session:
                                 rule_task = await SQLAlchemyRuleAnalysisRepository(
                                     session
                                 ).claim_next_pending()
-                        if rule_task is None:
+                        if generation_task is None and rule_task is None:
                             async with sessionmaker() as session:
                                 task = await SQLAlchemyAIAnalysisRepository(
                                     session
                                 ).claim_next_pending()
-                        if task is None and rule_task is None and not prefer_rule_scan:
+                        if (
+                            generation_task is None
+                            and task is None
+                            and rule_task is None
+                            and not prefer_rule_scan
+                        ):
                             async with sessionmaker() as session:
                                 rule_task = await SQLAlchemyRuleAnalysisRepository(
                                     session
                                 ).claim_next_pending()
+                        if (
+                            generation_task is None
+                            and task is None
+                            and rule_task is None
+                        ):
+                            async with sessionmaker() as session:
+                                generation_task = await SQLAlchemyRuleGenerationRepository(
+                                    session
+                                ).claim_next_pending()
                         prefer_rule_scan = not prefer_rule_scan
-                        if task is not None:
+                        prefer_generation = not prefer_generation
+                        if generation_task is not None:
+                            await self.process_rule_generation(
+                                generation_task, sessionmaker, checkpointer
+                            )
+                        elif task is not None:
                             await self.process_analysis(
                                 task=task,
                                 sessionmaker=sessionmaker,
@@ -114,6 +166,228 @@ class AnalysisWorker:
         finally:
             await engine.dispose()
             logger.info("Background Analysis Worker gracefully stopped.")
+
+    async def process_rule_generation(
+        self,
+        task: RuleGeneration,
+        sessionmaker: Any,
+        checkpointer: AsyncPostgresSaver,
+    ) -> None:
+        usage_handler = None
+        generated_code = None
+        failure = None
+        try:
+            async with sessionmaker() as session:
+                credential = await SQLAlchemyAIConfigurationRepository(
+                    session
+                ).get_credential(task.project_id, task.model.provider_id)
+                if credential is None:
+                    raise ValueError(
+                        f"Provider credentials are missing for provider "
+                        f"#{task.model.provider_id}."
+                    )
+                api_key = credential.api_key_encrypted.decode("utf-8")
+                provider_config = {}
+                if credential.config_encrypted:
+                    try:
+                        provider_config = json.loads(
+                            credential.config_encrypted.decode("utf-8")
+                        )
+                    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+                        raise ValueError(
+                            f"Provider credentials #{credential.id} have invalid "
+                            "encrypted configuration."
+                        ) from error
+                    if not isinstance(provider_config, dict):
+                        raise ValueError(
+                            f"Provider credentials #{credential.id} have invalid "
+                            "configuration."
+                        )
+
+            model = AIProviderRegistry.create_chat_model(
+                provider_name=task.model.provider.name,
+                model_identifier=task.model.model_identifier,
+                api_key=api_key,
+                config=provider_config,
+            )
+            usage_handler = UsageMetadataCallbackHandler()
+
+            if task.mode == GenerationMode.SIMPLE:
+                generated_code = await generate_simple_rule(
+                    model,
+                    task.initial_instruction,
+                    usage_handler,
+                )
+            else:
+                repo_url = task.project.github_repo_url
+                if not repo_url:
+                    raise ValueError(
+                        "A connected GitHub repository is required for "
+                        f"{task.mode.value} generation."
+                    )
+                repo_owner, repo_name = GitHubClient.parse_repo_string(repo_url)
+                async with sessionmaker() as session:
+                    github_client = GitHubClient(
+                        oauth_service=GitHubOAuthService(
+                            client_id=self.settings.github_client_id,
+                            client_secret=self.settings.github_client_secret,
+                            redirect_uri=self.settings.github_redirect_uri,
+                            auth_repository=SQLAlchemyAuthRepository(session),
+                            app_slug=self.settings.github_app_slug,
+                        )
+                    )
+                    repo_details = await github_client.get_repository_details(
+                        repo_url,
+                        user_id=task.started_by_user_id,
+                    )
+                    default_branch = repo_details.get("default_branch")
+                    if not isinstance(default_branch, str) or not default_branch:
+                        raise ValueError(
+                            "GitHub did not return a default branch for the project."
+                        )
+                    commit_sha = await github_client.resolve_commit(
+                        repo_owner,
+                        repo_name,
+                        default_branch,
+                        user_id=task.started_by_user_id,
+                    )
+                    repo_files = await GitHubCommitRepoSource(
+                        github_client=github_client,
+                        repo_owner=repo_owner,
+                        repo_name=repo_name,
+                        commit_sha=commit_sha,
+                        user_id=task.started_by_user_id,
+                    ).fetch_files()
+
+                sdk_files = load_sdk_files()
+                async with ModalSandboxSession(
+                    app_name=self.settings.modal_app_name,
+                    sandbox_timeout=self.settings.modal_sandbox_timeout_seconds,
+                    idle_timeout=self.settings.modal_sandbox_idle_timeout_seconds,
+                    token_id=(
+                        self.settings.modal_token_id.get_secret_value()
+                        if self.settings.modal_token_id
+                        else None
+                    ),
+                    token_secret=(
+                        self.settings.modal_token_secret.get_secret_value()
+                        if self.settings.modal_token_secret
+                        else None
+                    ),
+                ) as sandbox:
+                    await sandbox.write_files(repo_files, "/workspace/repo_real")
+                    await sandbox.write_files(sdk_files, "/workspace/rule_sdk")
+                    await sandbox.write_files(
+                        {".gitkeep": ""},
+                        "/workspace/test_repo",
+                    )
+                    if task.mode == GenerationMode.ITERATIVE:
+                        generated_code = await generate_iterative_rule(
+                            model=model,
+                            description=task.initial_instruction,
+                            sandbox=sandbox,
+                            max_model_calls=task.iteration_count,
+                            usage_handler=usage_handler,
+                            checkpointer=checkpointer,
+                            thread_id=task.langgraph_thread_id,
+                        )
+                    elif task.mode == GenerationMode.MULTI_AGENT:
+                        generated_code = await generate_multi_agent_rule(
+                            model=model,
+                            description=task.initial_instruction,
+                            sandbox=sandbox,
+                            max_model_calls=task.iteration_count,
+                            usage_handler=usage_handler,
+                            checkpointer=checkpointer,
+                            thread_id=task.langgraph_thread_id,
+                        )
+                    else:
+                        raise ValueError(f"Unsupported generation mode: {task.mode}.")
+        except Exception as error:
+            logger.exception("Rule generation #%s failed.", task.id)
+            failure = str(error)
+
+        usage = self._rule_generation_usage(task, usage_handler)
+        try:
+            async with sessionmaker() as session:
+                generation_repository = SQLAlchemyRuleGenerationRepository(session)
+                generation = await generation_repository.get_by_project_and_id(
+                    task.project_id, task.id
+                )
+                if generation is None:
+                    raise ValueError(f"Rule generation #{task.id} no longer exists.")
+                generation.input_tokens = usage["input_tokens"]
+                generation.output_tokens = usage["output_tokens"]
+                generation.cached_input_tokens = usage["cached_input_tokens"]
+                generation.cache_write_input_tokens = usage[
+                    "cache_write_input_tokens"
+                ]
+                generation.cache_write_input_tokens_long_ttl = usage[
+                    "cache_write_input_tokens_long_ttl"
+                ]
+                if failure is not None:
+                    generation.status = RunStatus.FAILED
+                    generation.error_message = failure
+                else:
+                    rule = await SQLAlchemyRuleRepository(session).create(
+                        project_id=task.project_id,
+                        name=task.rule_name,
+                        code=generated_code,
+                        state=RuleState.DRAFT,
+                    )
+                    generation.generated_rule_id = rule.id
+                    generation.status = RunStatus.COMPLETED
+                    generation.error_message = None
+                await generation_repository.commit()
+        except Exception as persistence_error:
+            logger.exception("Could not persist final status for rule generation #%s.", task.id)
+            try:
+                async with sessionmaker() as session:
+                    generation_repository = SQLAlchemyRuleGenerationRepository(session)
+                    generation = await generation_repository.get_by_project_and_id(
+                        task.project_id, task.id
+                    )
+                    if generation is not None:
+                        generation.status = RunStatus.FAILED
+                        generation.error_message = str(persistence_error)
+                        generation.input_tokens = usage["input_tokens"]
+                        generation.output_tokens = usage["output_tokens"]
+                        generation.cached_input_tokens = usage["cached_input_tokens"]
+                        generation.cache_write_input_tokens = usage[
+                            "cache_write_input_tokens"
+                        ]
+                        generation.cache_write_input_tokens_long_ttl = usage[
+                            "cache_write_input_tokens_long_ttl"
+                        ]
+                        await generation_repository.commit()
+            except Exception:
+                logger.exception(
+                    "Could not record persistence failure for rule generation #%s.",
+                    task.id,
+                )
+
+    @staticmethod
+    def _rule_generation_usage(task: RuleGeneration, usage_handler) -> dict[str, int]:
+        totals = {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cached_input_tokens": 0,
+            "cache_write_input_tokens": 0,
+            "cache_write_input_tokens_long_ttl": 0,
+        }
+        if usage_handler is None:
+            return totals
+        adapter = AIProviderRegistry.get_adapter(task.model.provider.name)
+        for usage in (usage_handler.usage_metadata or {}).values():
+            normalized = adapter.normalize_usage_metadata(usage)
+            totals["input_tokens"] += normalized.input_tokens
+            totals["output_tokens"] += normalized.output_tokens
+            totals["cached_input_tokens"] += normalized.cached_input_tokens
+            totals["cache_write_input_tokens"] += normalized.cache_write_input_tokens
+            totals["cache_write_input_tokens_long_ttl"] += (
+                normalized.cache_write_input_tokens_long_ttl
+            )
+        return totals
 
     async def process_analysis(
         self,

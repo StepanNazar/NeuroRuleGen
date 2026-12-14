@@ -71,6 +71,7 @@ class RuleGeneration(Base):
     generated_rule_id: Mapped[int | None] = mapped_column(
         ForeignKey(DeterministicRule.id), unique=True
     )
+    rule_name: Mapped[str] = mapped_column(Text)
     mode: Mapped[GenerationMode] = mapped_column(
         Enum(
             GenerationMode,
@@ -110,6 +111,10 @@ class RuleGeneration(Base):
     continuation_instruction: Mapped[str | None] = mapped_column(Text)
 
     __table_args__ = (
+        CheckConstraint(
+            func.length(func.trim(rule_name)) > 0,
+            name="rule_generations_rule_name",
+        ),
         CheckConstraint(
             (status != RunStatus.FAILED.name) | error_message.is_not(None),
             name="rule_generations_failure",

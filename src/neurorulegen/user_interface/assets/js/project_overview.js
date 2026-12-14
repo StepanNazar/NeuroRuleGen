@@ -6,6 +6,8 @@ document.getElementById('refresh-runs')?.addEventListener('click', async (event)
   url.searchParams.set('ai_limit', button.dataset.aiLimit);
   url.searchParams.set('rule_offset', button.dataset.ruleOffset);
   url.searchParams.set('rule_limit', button.dataset.ruleLimit);
+  url.searchParams.set('generation_offset', button.dataset.generationOffset);
+  url.searchParams.set('generation_limit', button.dataset.generationLimit);
   const result = await request(url);
   if (!result) return;
   // Keep each independently paginated list in place; change only visible statuses.

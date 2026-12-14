@@ -1,7 +1,13 @@
 from datetime import datetime, timezone
 
+from neurorulegen.ai_configuration.models import (
+    AIModel,
+    AIProvider,
+    ProjectProviderCredential,
+)
 from neurorulegen.common.enums import RunStatus
 from neurorulegen.rule_management.models import RepositoryRuleAnalysis
+from neurorulegen.rule_management.repository import SQLAlchemyRuleGenerationRepository
 
 PROJECT_ID = 401
 OWNER_ID = 301
@@ -217,3 +223,124 @@ def test_non_member_cannot_list_project_rules(rule_client):
     response = client.get(f"/projects/{PROJECT_ID}/rules")
 
     assert response.status_code == 403
+
+
+def test_generation_form_collects_rule_name_description_mode_and_iteration_count(
+    rule_client,
+):
+    client, _, _ = rule_client
+
+    response = client.get(f"/projects/{PROJECT_ID}/generations/new")
+
+    assert response.status_code == 200
+    assert 'name="rule_name"' in response.text
+    assert 'name="description"' in response.text
+    assert 'value="simple"' in response.text
+    assert 'value="iterative"' in response.text
+    assert 'value="multi_agent"' in response.text
+    assert 'name="iteration_count"' in response.text
+    assert 'max="20"' in response.text
+
+
+def test_generation_form_submission_creates_requested_run(rule_client):
+    client, _, _ = rule_client
+    submitted = {}
+
+    class FakeGenerationService:
+        async def request_generation(self, **kwargs):
+            submitted.update(kwargs)
+            return type("Generation", (), {"id": 812})()
+
+    from neurorulegen.web_controllers import analysis_management
+
+    client.app.dependency_overrides[
+        analysis_management.get_rule_generation_service
+    ] = lambda: FakeGenerationService()
+
+    response = client.post(
+        f"/projects/{PROJECT_ID}/generations/new",
+        data={
+            "rule_name": "Detect unsafe shell",
+            "description": "Flag shell command construction from user input.",
+            "model_id": "11",
+            "mode": "iterative",
+            "iteration_count": "20",
+        },
+        headers=_same_origin_headers(),
+        follow_redirects=False,
+    )
+
+    assert response.status_code == 303
+    assert response.headers["location"] == f"/projects/{PROJECT_ID}/generations/812/log"
+    assert submitted == {
+        "project_id": PROJECT_ID,
+        "user_id": OWNER_ID,
+        "rule_name": "Detect unsafe shell",
+        "description": "Flag shell command construction from user input.",
+        "model_id": 11,
+        "mode": "iterative",
+        "iteration_count": 20,
+    }
+
+
+def test_generation_request_is_persisted_and_claimable(rule_client, database):
+    client, _, _ = rule_client
+    _, session_factory = database
+
+    async def seed_model():
+        async with session_factory() as session:
+            provider = AIProvider(name="google_gemini")
+            session.add(provider)
+            await session.flush()
+            model = AIModel(
+                provider_id=provider.id,
+                model_identifier="generation-test-model",
+            )
+            session.add(model)
+            await session.flush()
+            session.add(
+                ProjectProviderCredential(
+                    project_id=PROJECT_ID,
+                    provider_id=provider.id,
+                    api_key_encrypted=b"test-api-key",
+                )
+            )
+            await session.commit()
+            return model.id
+
+    model_id = client.portal.call(seed_model)
+    response = client.post(
+        f"/projects/{PROJECT_ID}/generations/new",
+        data={
+            "rule_name": "Detect unsafe shell",
+            "description": "Find shell commands that include untrusted input.",
+            "model_id": str(model_id),
+            "mode": "iterative",
+            "iteration_count": "20",
+        },
+        headers=_same_origin_headers(),
+        follow_redirects=False,
+    )
+
+    assert response.status_code == 303
+    generation_id = int(response.headers["location"].split("/")[-2])
+
+    async def claim_generation():
+        async with session_factory() as session:
+            return await SQLAlchemyRuleGenerationRepository(
+                session
+            ).claim_next_pending()
+
+    generation = client.portal.call(claim_generation)
+    assert generation.id == generation_id
+    assert generation.rule_name == "Detect unsafe shell"
+    assert generation.initial_instruction == "Find shell commands that include untrusted input."
+    assert generation.iteration_count == 20
+    assert generation.status == RunStatus.RUNNING
+
+    log = client.get(response.headers["location"])
+    assert log.status_code == 200
+    assert "Rule generation" in log.text
+    assert "Detect unsafe shell" in log.text
+    assert "Running" in log.text
+    assert "generation-test-model" in log.text

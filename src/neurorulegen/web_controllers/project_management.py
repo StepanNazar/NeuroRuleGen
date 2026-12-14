@@ -41,7 +41,12 @@ from neurorulegen.project_management.services import (
     ProjectValidationError,
 )
 from neurorulegen.rule_management.analysis_services import RuleAnalysisService
-from neurorulegen.rule_management.repository import SQLAlchemyRuleAnalysisRepository
+from neurorulegen.rule_management.generation_services import RuleGenerationService
+from neurorulegen.rule_management.repository import (
+    SQLAlchemyRuleAnalysisRepository,
+    SQLAlchemyRuleGenerationRepository,
+    SQLAlchemyRuleRepository,
+)
 from neurorulegen.user_interface.rendering import pagination_context, render
 from neurorulegen.web_controllers.authentication_authorization import (
     get_auth_repository,
@@ -52,11 +57,6 @@ from neurorulegen.web_controllers.authentication_authorization import (
 )
 
 router = APIRouter()
-
-_generation_runs = [
-        {"id": i, "title": f"Generation #{103 + i} · shell=True", "status": "Completed"}
-        for i in range(1, 7)
-]
 
 
 def get_project_repository(
@@ -79,6 +79,17 @@ def get_rule_analysis_service(
         analysis_repository=SQLAlchemyRuleAnalysisRepository(db),
         project_repository=SQLAlchemyProjectRepository(db),
         github_client=github_client,
+    )
+
+
+def get_rule_generation_service(
+    db: AsyncSession = Depends(get_db_session),  # noqa: B008
+) -> RuleGenerationService:
+    return RuleGenerationService(
+        generation_repository=SQLAlchemyRuleGenerationRepository(db),
+        rule_repository=SQLAlchemyRuleRepository(db),
+        project_repository=SQLAlchemyProjectRepository(db),
+        ai_configuration_repository=SQLAlchemyAIConfigurationRepository(db),
     )
 
 
@@ -233,6 +244,9 @@ async def overview(
     project_service: ProjectManagementService = Depends(get_project_service),  # noqa: B008
     analysis_service: AnalysisManagementService = Depends(get_analysis_service),  # noqa: B008
     rule_analysis_service: RuleAnalysisService = Depends(get_rule_analysis_service),  # noqa: B008
+    generation_service: RuleGenerationService = Depends(
+        get_rule_generation_service
+    ),  # noqa: B008
 ):
     try:
         project = await project_service.get_project_details(project_id, current_user.id)
@@ -280,8 +294,37 @@ async def overview(
         for analysis in rule_analyses
     ]
 
-    rows_by_kind = {"ai": ai_rows, "rule": rule_rows, "generation": _generation_runs}
-    pagers = {"ai": ai_page, "rule": rule_page}
+    generation_count = await generation_service.count_project_generations(
+        project_id, current_user.id
+    )
+    generation_page = pagination_context(
+        request, generation_count, "generation_page", page_size=3
+    )
+    generations = await generation_service.list_project_generations(
+        project_id,
+        current_user.id,
+        offset=(generation_page["page"] - 1) * generation_page["page_size"],
+        limit=generation_page["page_size"],
+    )
+    generation_rows = [
+        {
+            "id": generation.id,
+            "title": f"Generation #{generation.id} · {generation.rule_name}",
+            "status": generation.status.value.capitalize(),
+        }
+        for generation in generations
+    ]
+
+    rows_by_kind = {
+        "ai": ai_rows,
+        "rule": rule_rows,
+        "generation": generation_rows,
+    }
+    pagers = {
+        "ai": ai_page,
+        "rule": rule_page,
+        "generation": generation_page,
+    }
     lists = []
     for kind, rows in rows_by_kind.items():
         if kind in pagers:
@@ -317,6 +360,11 @@ async def overview(
             "ai_limit": ai_page["page_size"],
             "rule_offset": (rule_page["page"] - 1) * rule_page["page_size"],
             "rule_limit": rule_page["page_size"],
+            "generation_offset": (
+                generation_page["page"] - 1
+            )
+            * generation_page["page_size"],
+            "generation_limit": generation_page["page_size"],
         },
         notification=request.query_params.get("notice", ""),
         notification_type=request.query_params.get("notice_type", "info"),
@@ -457,9 +505,14 @@ async def statuses(
     ai_limit: int = Query(default=3, ge=1, le=100),
     rule_offset: int = Query(default=0, ge=0),
     rule_limit: int = Query(default=3, ge=1, le=100),
+    generation_offset: int = Query(default=0, ge=0),
+    generation_limit: int = Query(default=3, ge=1, le=100),
     current_user: User = Depends(get_current_activated_user),  # noqa: B008
     analysis_service: AnalysisManagementService = Depends(get_analysis_service),  # noqa: B008
     rule_analysis_service: RuleAnalysisService = Depends(get_rule_analysis_service),  # noqa: B008
+    generation_service: RuleGenerationService = Depends(
+        get_rule_generation_service
+    ),  # noqa: B008
 ):
     ai_analyses = await analysis_service.list_project_analyses(
         project_id,
@@ -491,5 +544,17 @@ async def statuses(
                 limit=rule_limit,
             )
         ],
-        "generation": _generation_runs,
+        "generation": [
+            {
+                "id": generation.id,
+                "title": f"Generation #{generation.id} · {generation.rule_name}",
+                "status": generation.status.value.capitalize(),
+            }
+            for generation in await generation_service.list_project_generations(
+                project_id,
+                current_user.id,
+                offset=generation_offset,
+                limit=generation_limit,
+            )
+        ],
     }

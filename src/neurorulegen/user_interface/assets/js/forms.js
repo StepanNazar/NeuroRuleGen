@@ -79,7 +79,7 @@ provider?.addEventListener('change', () => {
 });
 const mode = document.getElementById('mode');
 function updateMode() {
-  const iterative = mode.value !== 'Simple';
+  const iterative = mode.value !== 'simple';
   document.getElementById('iteration-field').hidden = !iterative;
   document.getElementById('iterations').disabled = !iterative;
 }

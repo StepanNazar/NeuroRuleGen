@@ -34,6 +34,15 @@ from neurorulegen.rule_management.analysis_services import (
     RuleAnalysisPermissionError,
     RuleAnalysisService,
 )
+from neurorulegen.rule_management.generation_services import (
+    MAX_GENERATION_ITERATIONS,
+    RuleGenerationModelError,
+    RuleGenerationNameConflictError,
+    RuleGenerationNotFoundError,
+    RuleGenerationPermissionError,
+    RuleGenerationService,
+    RuleGenerationValidationError,
+)
 from neurorulegen.user_interface.rendering import render
 from neurorulegen.web_controllers.authentication_authorization import (
     get_current_activated_user,
@@ -41,6 +50,7 @@ from neurorulegen.web_controllers.authentication_authorization import (
 from neurorulegen.web_controllers.project_management import (
     get_rule_analysis_service,
     get_project_service,
+    get_rule_generation_service,
     project_context,
 )
 
@@ -211,20 +221,65 @@ async def rule_output(
 
 
 @router.get("/projects/{project_id}/generations/new")
-def generation_form(request: Request, project_id: int, description: str = ""):
+async def generation_form(
+    request: Request,
+    project_id: int,
+    description: str = "",
+    current_user: User = Depends(get_current_activated_user),  # noqa: B008
+    project_service=Depends(get_project_service),  # noqa: B008
+    generation_service: RuleGenerationService = Depends(
+        get_rule_generation_service
+    ),  # noqa: B008
+):
+    project = await project_service.get_project_details(project_id, current_user.id)
+    models = await generation_service.get_available_models(project_id)
     return render(
         request,
         "pages/analysis_management/generation.html",
         "Generate a rule",
+        rule_name="",
         description=description,
-        **project_context(project_id),
+        models=models,
+        max_iterations=MAX_GENERATION_ITERATIONS,
+        **project_context(project_id, project, current_user),
     )
 
 
 @router.post("/projects/{project_id}/generations/new")
-def start_generation(project_id: int):
+async def start_generation(
+    project_id: int,
+    rule_name: Annotated[str, Form()],
+    description: Annotated[str, Form()],
+    model_id: Annotated[int, Form()],
+    mode: Annotated[str, Form()],
+    iteration_count: Annotated[int | None, Form()] = None,
+    current_user: User = Depends(get_current_activated_user),  # noqa: B008
+    generation_service: RuleGenerationService = Depends(
+        get_rule_generation_service
+    ),  # noqa: B008
+):
+    try:
+        generation = await generation_service.request_generation(
+            project_id=project_id,
+            user_id=current_user.id,
+            rule_name=rule_name,
+            description=description,
+            model_id=model_id,
+            mode=mode,
+            iteration_count=iteration_count,
+        )
+    except RuleGenerationNameConflictError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except RuleGenerationModelError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    except RuleGenerationNotFoundError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except RuleGenerationPermissionError as error:
+        raise HTTPException(status_code=403, detail=str(error)) from error
+    except RuleGenerationValidationError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
     return RedirectResponse(
-        f"/projects/{project_id}/generations/1/log", status_code=303
+        f"/projects/{project_id}/generations/{generation.id}/log", status_code=303
     )
 
 
@@ -237,6 +292,9 @@ async def run_log(
     current_user: User = Depends(get_current_activated_user),  # noqa: B008
     project_service=Depends(get_project_service),  # noqa: B008
     analysis_service: AnalysisManagementService = Depends(get_analysis_service),  # noqa: B008
+    generation_service: RuleGenerationService = Depends(
+        get_rule_generation_service
+    ),  # noqa: B008
 ):
     generation = "/generations/" in request.url.path
     project = await project_service.get_project_details(project_id, current_user.id)
@@ -293,16 +351,39 @@ async def run_log(
                     ]
                 )
     else:
+        try:
+            rule_generation = await generation_service.get_generation(
+                project_id=project_id,
+                generation_id=run_id,
+                user_id=current_user.id,
+            )
+        except RuleGenerationNotFoundError as error:
+            raise HTTPException(status_code=404, detail=str(error)) from error
+        except RuleGenerationPermissionError as error:
+            raise HTTPException(status_code=403, detail=str(error)) from error
+        mode_labels = {
+            "simple": "Simple",
+            "iterative": "Iterative",
+            "multi_agent": "Multi-agent",
+        }
         run_dict = {
             "id": run_id,
             "title": f"Rule generation #{run_id}",
-            "status": "Completed",
-            "provider": "OpenAI",
-            "model": "gpt-5",
-            "author": "developer@example.com",
-            "mode": "Iterative",
-            "iterations": 3,
-            "instruction": "Draft a rule",
+            "status": rule_generation.status.value.capitalize(),
+            "provider": rule_generation.model.provider.name,
+            "model": rule_generation.model.model_identifier,
+            "author": rule_generation.started_by_user.email,
+            "mode": mode_labels[rule_generation.mode.value],
+            "iterations": rule_generation.iteration_count,
+            "instruction": rule_generation.initial_instruction,
+            "rule_name": rule_generation.rule_name,
+            "rule_id": rule_generation.generated_rule_id,
+            "error": rule_generation.error_message,
+            "input_tokens": rule_generation.input_tokens,
+            "output_tokens": rule_generation.output_tokens,
+            "total_tokens": (
+                rule_generation.input_tokens + rule_generation.output_tokens
+            ),
             "original": None,
         }
         events = []
@@ -337,9 +418,9 @@ async def fork(
     instruction = str(data.get("instruction", ""))
 
     if generation:
-        return RedirectResponse(
-            f"/projects/{project_id}/generations/105/log?original={run_id}&event={event_id}",
-            status_code=303,
+        raise HTTPException(
+            status_code=400,
+            detail="Rule-generation checkpoint forks are not available.",
         )
 
     fork_run, drifted = await analysis_service.create_fork(

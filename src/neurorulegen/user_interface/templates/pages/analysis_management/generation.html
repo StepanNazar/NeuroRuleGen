@@ -6,9 +6,22 @@
         <section class="card h-100">
           <div class="card-body">
             <h2 class="h5">Problem description</h2>
-            <label class="form-label" for="description">Description / comment</label
-            ><textarea class="form-control" rows="12" id="description" name="description" required>
-{{ description }}</textarea>
+            <label class="form-label" for="rule-name">Rule name</label>
+            <input
+              class="form-control mb-3"
+              id="rule-name"
+              name="rule_name"
+              value="{{ rule_name }}"
+              required
+            />
+            <label class="form-label" for="description">Problem this rule should detect</label>
+            <textarea
+              class="form-control"
+              rows="10"
+              id="description"
+              name="description"
+              required
+            >{{ description }}</textarea>
           </div>
         </section>
       </div>
@@ -16,35 +29,43 @@
         <section class="card">
           <div class="card-body">
             <h2 class="h5">Generation parameters</h2>
-            <label class="form-label" for="provider">Provider</label>
-            <select class="form-select mb-3" name="provider" id="provider">
-              <option value="openai">OpenAI</option>
-              <option value="anthropic">Anthropic</option>
-            </select>
             <label class="form-label" for="model">Model</label>
-            <select class="form-select mb-3" name="model" id="model">
-              <option value="gpt-5">gpt-5</option>
+            <select class="form-select mb-3" name="model_id" id="model" required>
+              <option value="">Select a model</option>
+              {% for model in models %}
+                <option value="{{ model.id }}">
+                  {{ model.provider }} · {{ model.name }}
+                </option>
+              {% endfor %}
             </select>
+            {% if not models %}
+              <p class="alert alert-warning">
+                Configure an AI provider and model for this project before generating a rule.
+              </p>
+            {% endif %}
             <label class="form-label" for="mode">Mode</label>
-            <select class="form-select mb-3" id="mode" name="mode">
-              <option>Simple</option>
-              <option>Iterative</option>
-              <option>Multi-agent</option>
+            <select class="form-select mb-3" id="mode" name="mode" required>
+              <option value="simple">Simple</option>
+              <option value="iterative">Iterative</option>
+              <option value="multi_agent">Multi-agent</option>
             </select>
             <div id="iteration-field" hidden>
               <label class="form-label" for="iterations">Iteration count</label>
               <input
                 class="form-control mb-3"
                 id="iterations"
-                name="iterations"
+                name="iteration_count"
                 type="number"
                 min="1"
-                max="20"
+                max="{{ max_iterations }}"
                 value="3"
+                required
               />
             </div>
             <div class="d-flex flex-wrap align-items-center gap-2">
-              <button class="btn btn-primary">Generate</button>
+              <button class="btn btn-primary" {% if not models %}disabled{% endif %}>
+                Generate
+              </button>
               <a class="btn btn-secondary" href="/projects/{{ project.id }}">Cancel</a>
             </div>
           </div>

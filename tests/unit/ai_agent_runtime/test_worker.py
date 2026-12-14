@@ -3,6 +3,8 @@ from types import SimpleNamespace
 
 from neurorulegen.ai_agent_runtime import worker as worker_module
 from neurorulegen.ai_agent_runtime.worker import AnalysisWorker
+from neurorulegen.common.enums import RunStatus
+from neurorulegen.rule_management.models import GenerationMode, RuleState
 
 
 class FakeSessionFactory:
@@ -170,3 +172,101 @@ def test_process_analysis_uses_starter_oauth_and_closes_session_before_agent(
         "cache_write_input_tokens": 3,
         "cache_write_input_tokens_long_ttl": 2,
     }
+
+
+def test_process_rule_generation_persists_generated_rule_as_draft(monkeypatch):
+    class FakeSessionFactory:
+        def __call__(self):
+            class SessionContext:
+                async def __aenter__(self):
+                    return object()
+
+                async def __aexit__(self, exc_type, exc_value, traceback):
+                    return False
+
+            return SessionContext()
+
+    class FakeConfigurationRepository:
+        def __init__(self, session):
+            pass
+
+        async def get_credential(self, project_id, provider_id):
+            return SimpleNamespace(
+                id=3,
+                api_key_encrypted=b"provider-key",
+                config_encrypted=None,
+            )
+
+    class FakeGenerationRepository:
+        def __init__(self, session):
+            pass
+
+        async def get_by_project_and_id(self, project_id, generation_id):
+            return task
+
+        async def commit(self):
+            pass
+
+    class FakeRuleRepository:
+        def __init__(self, session):
+            pass
+
+        async def create(self, **kwargs):
+            persisted_rule.update(kwargs)
+            return SimpleNamespace(id=91)
+
+    async def generate_rule(model, description, usage_handler):
+        return "def check(repo):\n    repo.report('app.py', 1, 'Found')\n"
+
+    persisted_rule = {}
+    task = SimpleNamespace(
+        id=72,
+        project_id=9,
+        started_by_user_id=42,
+        model_id=17,
+        model=SimpleNamespace(
+            provider_id=2,
+            provider=SimpleNamespace(name="google_gemini"),
+            model_identifier="fake-model",
+        ),
+        mode=GenerationMode.SIMPLE,
+        iteration_count=None,
+        rule_name="Generated rule",
+        initial_instruction="Find the issue",
+        status=RunStatus.RUNNING,
+        generated_rule_id=None,
+        error_message=None,
+    )
+    monkeypatch.setattr(
+        worker_module,
+        "SQLAlchemyAIConfigurationRepository",
+        FakeConfigurationRepository,
+    )
+    monkeypatch.setattr(
+        worker_module,
+        "SQLAlchemyRuleGenerationRepository",
+        FakeGenerationRepository,
+    )
+    monkeypatch.setattr(
+        worker_module, "SQLAlchemyRuleRepository", FakeRuleRepository
+    )
+    monkeypatch.setattr(
+        worker_module.AIProviderRegistry,
+        "create_chat_model",
+        lambda **kwargs: object(),
+    )
+    monkeypatch.setattr(worker_module, "generate_simple_rule", generate_rule)
+
+    worker = AnalysisWorker.__new__(AnalysisWorker)
+    asyncio.run(
+        worker.process_rule_generation(task, FakeSessionFactory(), object())
+    )
+
+    assert persisted_rule == {
+        "project_id": 9,
+        "name": "Generated rule",
+        "code": "def check(repo):\n    repo.report('app.py', 1, 'Found')\n",
+        "state": RuleState.DRAFT,
+    }
+    assert task.generated_rule_id == 91
+    assert task.status == RunStatus.COMPLETED
