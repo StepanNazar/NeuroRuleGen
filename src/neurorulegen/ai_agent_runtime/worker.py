@@ -177,15 +177,33 @@ class AnalysisWorker:
         generated_code = None
         failure = None
         try:
+            project_system_prompt = task.project.additional_system_prompt
+            skills_files: dict[str, str] = {}
             async with sessionmaker() as session:
-                credential = await SQLAlchemyAIConfigurationRepository(
+                ai_configuration_repository = SQLAlchemyAIConfigurationRepository(
                     session
-                ).get_credential(task.project_id, task.model.provider_id)
+                )
+                credential = await ai_configuration_repository.get_credential(
+                    task.project_id,
+                    task.model.provider_id,
+                )
                 if credential is None:
                     raise ValueError(
                         f"Provider credentials are missing for provider "
                         f"#{task.model.provider_id}."
                     )
+                if task.mode in {
+                    GenerationMode.ITERATIVE,
+                    GenerationMode.MULTI_AGENT,
+                }:
+                    enabled_skills = await ai_configuration_repository.get_agent_skills(
+                        task.project_id
+                    )
+                    skills_files = {
+                        skill.name: skill.content
+                        for skill in enabled_skills
+                        if skill.enabled
+                    }
                 api_key = credential.api_key_encrypted.decode("utf-8")
                 provider_config = {}
                 if credential.config_encrypted:
@@ -290,6 +308,8 @@ class AnalysisWorker:
                             usage_handler=usage_handler,
                             checkpointer=checkpointer,
                             thread_id=task.langgraph_thread_id,
+                            project_system_prompt=project_system_prompt,
+                            skills_files=skills_files,
                         )
                     elif task.mode == GenerationMode.MULTI_AGENT:
                         generated_code = await generate_multi_agent_rule(
@@ -300,6 +320,8 @@ class AnalysisWorker:
                             usage_handler=usage_handler,
                             checkpointer=checkpointer,
                             thread_id=task.langgraph_thread_id,
+                            project_system_prompt=project_system_prompt,
+                            skills_files=skills_files,
                         )
                     else:
                         raise ValueError(f"Unsupported generation mode: {task.mode}.")

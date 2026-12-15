@@ -222,6 +222,7 @@ def test_process_rule_generation_persists_generated_rule_as_draft(monkeypatch):
     task = SimpleNamespace(
         id=72,
         project_id=9,
+        project=SimpleNamespace(additional_system_prompt=None),
         started_by_user_id=42,
         model_id=17,
         model=SimpleNamespace(
