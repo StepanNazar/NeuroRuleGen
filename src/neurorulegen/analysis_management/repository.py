@@ -243,7 +243,6 @@ class SQLAlchemyAIAnalysisRepository(AIAnalysisRepository):
             select(AIAnalysis)
             .join(PullRequest)
             .options(
-                selectinload(AIAnalysis.pull_request),
                 selectinload(AIAnalysis.model),
                 selectinload(AIAnalysis.started_by_user),
             )
