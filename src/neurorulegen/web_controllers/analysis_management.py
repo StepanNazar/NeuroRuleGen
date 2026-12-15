@@ -35,7 +35,6 @@ from neurorulegen.rule_management.analysis_services import (
     RuleAnalysisService,
 )
 from neurorulegen.rule_management.generation_services import (
-    MAX_GENERATION_ITERATIONS,
     RuleGenerationModelError,
     RuleGenerationNameConflictError,
     RuleGenerationNotFoundError,
@@ -240,7 +239,6 @@ async def generation_form(
         rule_name="",
         description=description,
         models=models,
-        max_iterations=MAX_GENERATION_ITERATIONS,
         **project_context(project_id, project, current_user),
     )
 

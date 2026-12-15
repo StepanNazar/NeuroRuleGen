@@ -13,8 +13,6 @@ from neurorulegen.rule_management.repository import (
     RuleRepository,
 )
 
-MAX_GENERATION_ITERATIONS = 20
-
 
 class RuleGenerationError(Exception):
     """Base exception for rule-generation errors."""
@@ -105,10 +103,9 @@ class RuleGenerationService:
         elif (
             iteration_count is None
             or iteration_count < 1
-            or iteration_count > MAX_GENERATION_ITERATIONS
         ):
             raise RuleGenerationValidationError(
-                f"Iteration count must be between 1 and {MAX_GENERATION_ITERATIONS}."
+                f"Iteration count must be >= 1."
             )
 
         models = await self.get_available_models(project_id)
