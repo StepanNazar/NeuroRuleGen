@@ -239,7 +239,6 @@ def test_generation_form_collects_rule_name_description_mode_and_iteration_count
     assert 'value="iterative"' in response.text
     assert 'value="multi_agent"' in response.text
     assert 'name="iteration_count"' in response.text
-    assert 'max="20"' in response.text
 
 
 def test_generation_form_submission_creates_requested_run(rule_client):

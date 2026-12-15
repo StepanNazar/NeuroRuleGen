@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import math
 import re
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Any, TypedDict
@@ -196,6 +197,7 @@ async def generate_iterative_rule(
             guard,
             filesystem,
             skills_middleware,
+            ModelCallBudgetWarningMiddleware(max_model_calls),
             ModelCallLimitMiddleware(
                 run_limit=max_model_calls,
                 exit_behavior="end",
@@ -215,6 +217,7 @@ async def generate_iterative_rule(
             "messages": [HumanMessage(content=description)],
             "rule_code": RULE_TEMPLATE,
             "test_files": {},
+            "budget_warning_sent": False,
         },
         config=config,
     )
@@ -272,6 +275,7 @@ def _build_agent_backend(
 class IterativeRuleState(AgentState):
     rule_code: Annotated[str, _replace_value]
     test_files: Annotated[dict[str, str], _merge_test_files]
+    budget_warning_sent: bool
 
 
 class MultiAgentRuleState(TypedDict):
@@ -392,6 +396,10 @@ async def generate_multi_agent_rule(
             skills_middleware=skills_middleware,
             skills_state=skills_state,
             usage_handler=usage_handler,
+            remaining_model_calls=(
+                state["max_model_calls"] - state["model_calls"]
+            ),
+            max_model_calls=state["max_model_calls"],
         )
         updates: dict[str, Any] = {
             "writer_messages": [response],
@@ -422,6 +430,10 @@ async def generate_multi_agent_rule(
             skills_middleware=skills_middleware,
             skills_state=skills_state,
             usage_handler=usage_handler,
+            remaining_model_calls=(
+                state["max_model_calls"] - state["model_calls"]
+            ),
+            max_model_calls=state["max_model_calls"],
         )
         return {
             "critic_messages": [response],
@@ -728,6 +740,8 @@ async def _invoke_with_skills(
     skills_middleware: SkillsMiddleware,
     skills_state: dict[str, Any],
     usage_handler: UsageMetadataCallbackHandler,
+    remaining_model_calls: int,
+    max_model_calls: int,
 ) -> AIMessage:
     """Use the skills middleware to inject skills metadata into system message."""
     system_message = messages[0]
@@ -740,6 +754,11 @@ async def _invoke_with_skills(
         state={"messages": conversation, **skills_state},
     )
     request = skills_middleware.modify_request(request)
+    warning = _model_budget_warning(remaining_model_calls, max_model_calls)
+    if warning:
+        request = request.override(
+            messages=[*request.messages, HumanMessage(content=warning)]
+        )
     model_messages = (
         [request.system_message] if request.system_message is not None else []
     ) + request.messages
@@ -747,6 +766,41 @@ async def _invoke_with_skills(
         model_messages,
         config={"callbacks": [usage_handler]},
     )
+
+
+def _model_budget_warning(
+    remaining_model_calls: int,
+    max_model_calls: int,
+) -> str | None:
+    warning_threshold = max(3, math.ceil(max_model_calls * 0.3))
+    if remaining_model_calls > warning_threshold:
+        return None
+    return (
+        f"[MODEL CALL BUDGET WARNING] {remaining_model_calls} of "
+        f"{max_model_calls} model call(s) remain, including this call. "
+        "Prioritize completing the rule and any essential verification now."
+    )
+
+
+class ModelCallBudgetWarningMiddleware(AgentMiddleware):
+    def __init__(self, max_model_calls: int) -> None:
+        self._max_model_calls = max_model_calls
+
+    def before_model(self, state: IterativeRuleState, runtime) -> dict[str, Any] | None:
+        if state.get("budget_warning_sent", False):
+            return None
+        completed_calls = state.get("run_model_call_count", 0)
+        remaining_model_calls = self._max_model_calls - completed_calls
+        warning = _model_budget_warning(
+            remaining_model_calls,
+            self._max_model_calls,
+        )
+        if warning is None:
+            return None
+        return {
+            "messages": [HumanMessage(content=warning)],
+            "budget_warning_sent": True,
+        }
 
 
 def _merge_test_files(

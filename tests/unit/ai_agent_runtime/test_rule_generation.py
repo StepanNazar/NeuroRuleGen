@@ -12,6 +12,7 @@ from langgraph.types import Command
 
 from neurorulegen.ai_agent_runtime.rule_generation import (
     _execute_filesystem_tool,
+    _model_budget_warning,
     generate_iterative_rule,
     generate_multi_agent_rule,
     generate_simple_rule,
@@ -126,6 +127,7 @@ def test_iterative_generation_includes_project_prompt_and_enabled_skills():
 
 def test_iterative_generation_applies_model_call_limit(monkeypatch):
     ToolAwareFakeChatModel.calls = 0
+    ToolAwareFakeChatModel.seen_messages = []
     monkeypatch.setattr(BaseSandbox, "_awrite_preflight", skip_workspace_preflight)
     model = ToolAwareFakeChatModel(
         messages=iter(
@@ -163,6 +165,63 @@ def test_iterative_generation_applies_model_call_limit(monkeypatch):
     result = asyncio.run(generate())
     assert "def check" in result
     assert ToolAwareFakeChatModel.calls == 1
+    prompt = "\n".join(
+        _message_text_for_test(message)
+        for message in ToolAwareFakeChatModel.seen_messages[0]
+    )
+    assert "1 of 1 model call(s) remain" in prompt
+    assert ToolAwareFakeChatModel.seen_messages[0][-1].type == "human"
+    monkeypatch.undo()
+
+
+def test_iterative_warns_when_thirty_percent_of_budget_remains(monkeypatch):
+    ToolAwareFakeChatModel.calls = 0
+    ToolAwareFakeChatModel.seen_messages = []
+    monkeypatch.setattr(BaseSandbox, "_awrite_preflight", skip_workspace_preflight)
+    read_sdk_file = lambda call_id: AIMessage(
+        content="",
+        tool_calls=[
+            {
+                "name": "read_file",
+                "args": {"file_path": "/workspace/rule_sdk/__init__.py"},
+                "id": call_id,
+                "type": "tool_call",
+            }
+        ],
+    )
+    model = ToolAwareFakeChatModel(
+        messages=iter(
+            [
+                *(read_sdk_file(f"read-{index}") for index in range(7)),
+                AIMessage(content=f"```python\n{RULE_CODE}\n```"),
+            ]
+        )
+    )
+
+    async def generate():
+        async with LocalTempDirSandbox() as sandbox:
+            await seed_sandbox(sandbox)
+            return await generate_iterative_rule(
+                model=model,
+                description="find the problem",
+                sandbox=sandbox,
+                max_model_calls=10,
+                usage_handler=UsageMetadataCallbackHandler(),
+            )
+
+    result = asyncio.run(generate())
+    assert "Problem detected" in result
+    assert ToolAwareFakeChatModel.calls == 8
+    first_prompt = "\n".join(
+        _message_text_for_test(message)
+        for message in ToolAwareFakeChatModel.seen_messages[0]
+    )
+    warning_prompt = "\n".join(
+        _message_text_for_test(message)
+        for message in ToolAwareFakeChatModel.seen_messages[7]
+    )
+    assert "MODEL CALL BUDGET WARNING" not in first_prompt
+    assert "3 of 10 model call(s) remain" in warning_prompt
     monkeypatch.undo()
 
 
@@ -423,6 +482,7 @@ def test_multi_agent_merges_parallel_test_file_snapshots(monkeypatch):
 
 def test_multi_agent_uses_one_shared_model_call_budget(monkeypatch):
     ToolAwareFakeChatModel.calls = 0
+    ToolAwareFakeChatModel.seen_messages = []
     monkeypatch.setattr(BaseSandbox, "_awrite_preflight", skip_workspace_preflight)
     model = ToolAwareFakeChatModel(messages=iter([writer_rule_tool_call()]))
 
@@ -442,6 +502,28 @@ def test_multi_agent_uses_one_shared_model_call_budget(monkeypatch):
     result = asyncio.run(generate())
     assert "def check" in result
     assert ToolAwareFakeChatModel.calls == 1
+    prompt = "\n".join(
+        _message_text_for_test(message)
+        for message in ToolAwareFakeChatModel.seen_messages[0]
+    )
+    assert "1 of 1 model call(s) remain" in prompt
+    assert ToolAwareFakeChatModel.seen_messages[0][-1].type == "human"
+    assert "MODEL CALL BUDGET WARNING" not in _message_text_for_test(
+        ToolAwareFakeChatModel.seen_messages[0][0]
+    )
+
+
+@pytest.mark.parametrize(
+    ("max_model_calls", "warning_threshold"),
+    [(1, 1), (10, 3), (15, 5), (20, 6)],
+)
+def test_model_call_warning_threshold(max_model_calls, warning_threshold):
+    assert (
+        _model_budget_warning(warning_threshold, max_model_calls) is not None
+    )
+    assert (
+        _model_budget_warning(warning_threshold + 1, max_model_calls) is None
+    )
 
 
 def test_multi_agent_budget_is_shared_between_writer_and_critic(monkeypatch):
@@ -792,7 +874,7 @@ def test_generation_request_persists_name_description_mode_and_maximum_count():
 def test_generation_request_rejects_non_positive_iteration_count():
     service, _ = make_generation_service()
 
-    with pytest.raises(RuleGenerationValidationError, match="between 1 and 20"):
+    with pytest.raises(RuleGenerationValidationError, match=">= 1"):
         asyncio.run(
             service.request_generation(
                 project_id=1,
@@ -802,23 +884,6 @@ def test_generation_request_rejects_non_positive_iteration_count():
                 model_id=11,
                 mode="iterative",
                 iteration_count=0,
-            )
-        )
-
-
-def test_generation_request_rejects_iteration_count_above_limit():
-    service, _ = make_generation_service()
-
-    with pytest.raises(RuleGenerationValidationError, match="between 1 and 20"):
-        asyncio.run(
-            service.request_generation(
-                project_id=1,
-                user_id=2,
-                rule_name="Rule",
-                description="Find issue",
-                model_id=11,
-                mode="multi_agent",
-                iteration_count=21,
             )
         )
 
