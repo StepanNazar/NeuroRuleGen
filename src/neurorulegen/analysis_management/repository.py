@@ -47,6 +47,10 @@ class PullRequestRepository(ABC):
     ) -> PullRequest:
         pass
 
+    @abstractmethod
+    async def get_by_id(self, pr_id: int) -> PullRequest | None:
+        pass
+
 
 class AIAnalysisRepository(ABC):
     @abstractmethod
@@ -196,6 +200,11 @@ class SQLAlchemyPullRequestRepository(PullRequestRepository):
         self.session.add(pr)
         await self.session.flush()
         return pr
+
+    async def get_by_id(self, pr_id: int) -> PullRequest | None:
+        stmt = select(PullRequest).where(PullRequest.id == pr_id)
+        result = await self.session.execute(stmt)
+        return result.scalars().first()
 
 
 class SQLAlchemyAIAnalysisRepository(AIAnalysisRepository):

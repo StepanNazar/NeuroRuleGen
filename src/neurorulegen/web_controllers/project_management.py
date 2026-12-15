@@ -108,6 +108,11 @@ def get_project_service(
         base_url=settings.base_url,
     )
 
+def get_pull_request_repository(
+    db: AsyncSession = Depends(get_db_session),  # noqa: B008
+) -> SQLAlchemyPullRequestRepository:
+    return SQLAlchemyPullRequestRepository(db)
+
 
 def get_analysis_service(
     db: AsyncSession = Depends(get_db_session),  # noqa: B008
@@ -247,6 +252,7 @@ async def overview(
     generation_service: RuleGenerationService = Depends(
         get_rule_generation_service
     ),  # noqa: B008
+    pr_repo: SQLAlchemyPullRequestRepository = Depends(get_pull_request_repository),  # noqa: B008
 ):
     try:
         project = await project_service.get_project_details(project_id, current_user.id)
@@ -270,9 +276,7 @@ async def overview(
     ai_rows = [
         {
             "id": analysis.id,
-            "title": f"PR #{analysis.pull_request.github_pr_number}"
-            if analysis.pull_request
-            else f"Analysis #{analysis.id}",
+            "title": f"PR #{(await pr_repo.get_by_id(analysis.pull_request_id)).github_pr_number}",
             "status": analysis.status.value.capitalize(),
         }
         for analysis in ai_analyses
@@ -513,6 +517,7 @@ async def statuses(
     generation_service: RuleGenerationService = Depends(
         get_rule_generation_service
     ),  # noqa: B008
+    pr_repo: SQLAlchemyPullRequestRepository = Depends(get_pull_request_repository),  # noqa: B008
 ):
     ai_analyses = await analysis_service.list_project_analyses(
         project_id,
@@ -524,9 +529,7 @@ async def statuses(
         "ai": [
             {
                 "id": analysis.id,
-                "title": f"PR #{analysis.pull_request.github_pr_number}"
-                if analysis.pull_request
-                else f"Analysis #{analysis.id}",
+                "title": f"PR #{(await pr_repo.get_by_id(analysis.pull_request_id)).github_pr_number}",
                 "status": analysis.status.value.capitalize(),
             }
             for analysis in ai_analyses
