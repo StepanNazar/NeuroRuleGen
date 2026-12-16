@@ -79,6 +79,7 @@ class AIAnalysis(Base):
     source_analysis_id: Mapped[int | None] = mapped_column(ForeignKey("ai_analyses.id"))
     source_checkpoint_ns: Mapped[str | None] = mapped_column(Text)
     source_checkpoint_id: Mapped[str | None] = mapped_column(Text)
+    head_checkpoint_id: Mapped[str | None] = mapped_column(Text)
     mcp_config_hash: Mapped[bytes] = mapped_column(LargeBinary)
     skills_config_hash: Mapped[bytes] = mapped_column(LargeBinary)
     input_tokens: Mapped[int] = mapped_column(BigInteger, server_default="0")

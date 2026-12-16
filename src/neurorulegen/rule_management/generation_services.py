@@ -2,6 +2,8 @@
 
 import uuid
 from collections.abc import Sequence
+import hashlib
+import json
 
 from neurorulegen.ai_configuration.providers import AIProviderRegistry
 from neurorulegen.ai_configuration.repository import AIConfigurationRepository
@@ -162,6 +164,77 @@ class RuleGenerationService:
         if generation is None:
             raise RuleGenerationNotFoundError("Rule generation not found.")
         return generation
+
+    async def create_fork(
+        self,
+        project_id: int,
+        generation_id: int,
+        user_id: int,
+        checkpoint_id: str,
+        checkpoint_ns: str,
+        instruction: str,
+    ) -> tuple[RuleGeneration, bool]:
+        source = await self.get_generation(project_id, generation_id, user_id)
+        if source.mode == GenerationMode.SIMPLE:
+            raise RuleGenerationValidationError(
+                "Simple rule generations cannot be continued from a checkpoint."
+            )
+        if not instruction.strip():
+            raise RuleGenerationValidationError("A continuation instruction is required.")
+        if not source.repo_commit_sha:
+            raise RuleGenerationValidationError(
+                "The source generation has no repository commit snapshot."
+            )
+
+        models = await self.get_available_models(project_id)
+        if not any(model["id"] == source.model_id for model in models):
+            raise RuleGenerationModelError(
+                "The source model is no longer configured for this project."
+            )
+
+        skills_hash = await self.compute_skills_hash(project_id)
+        fork = await self.generation_repository.create(
+            project_id=project_id,
+            started_by_user_id=user_id,
+            model_id=source.model_id,
+            rule_name=f"{source.rule_name} (Fork)",
+            initial_instruction=source.initial_instruction,
+            mode=source.mode,
+            iteration_count=source.iteration_count,
+            langgraph_thread_id=source.langgraph_thread_id,
+        )
+        fork_name = f"{source.rule_name} (Fork {fork.id})"
+        suffix = 1
+        while await self.rule_repository.get_by_project_and_name(project_id, fork_name):
+            suffix += 1
+            fork_name = f"{source.rule_name} (Fork {fork.id}-{suffix})"
+        fork.rule_name = fork_name
+        fork.source_generation_id = source.id
+        fork.source_checkpoint_ns = checkpoint_ns
+        fork.source_checkpoint_id = checkpoint_id
+        fork.continuation_instruction = instruction.strip()
+        fork.repo_commit_sha = source.repo_commit_sha
+        fork.skills_config_hash = skills_hash
+        await self.generation_repository.commit()
+        return fork, source.skills_config_hash != skills_hash
+
+    async def skills_changed(self, generation: RuleGeneration) -> bool:
+        if generation.mode == GenerationMode.SIMPLE:
+            return False
+        current_hash = await self.compute_skills_hash(generation.project_id)
+        return generation.skills_config_hash != current_hash
+
+    async def compute_skills_hash(self, project_id: int) -> bytes:
+        skills = await self.ai_configuration_repository.get_agent_skills(
+            project_id
+        )
+        current = sorted(
+            [{"name": skill.name, "content": skill.content} for skill in skills if skill.enabled],
+            key=lambda skill: skill["name"],
+        )
+        return hashlib.sha256(
+            json.dumps(current, sort_keys=True).encode()
+        ).digest()
 
     async def _verify_project_member(self, project_id: int, user_id: int) -> None:
         project = await self.project_repository.get_project_by_id(project_id)

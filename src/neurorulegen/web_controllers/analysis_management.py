@@ -20,6 +20,7 @@ from neurorulegen.analysis_management.services import (
     AnalysisManagementService,
     AnalysisNotFoundError,
     AnalysisPermissionDeniedError,
+    AnalysisValidationError,
     ModelNotConfiguredError,
 )
 from neurorulegen.authentication_authorization.models import User
@@ -301,9 +302,6 @@ async def run_log(
         analysis, findings_list = await analysis_service.get_analysis_result(
             project_id=project_id, user_id=current_user.id, analysis_id=run_id
         )
-        mcp_names, skill_names = await analysis_service.get_analysis_config_snapshot(
-            project_id
-        )
         run_dict = {
             "id": analysis.id,
             "title": f"Analysis #{analysis.id}",
@@ -316,38 +314,29 @@ async def run_log(
             "total_tokens": analysis.input_tokens + analysis.output_tokens,
             "base_commit": analysis.base_commit_hash,
             "head_commit": analysis.head_commit_hash,
-            "mcp_names": mcp_names,
-            "skill_names": skill_names,
-            "instruction": analysis.continuation_instruction or analysis.system_prompt,
+            "system_prompt": analysis.system_prompt,
+            "instruction": analysis.continuation_instruction or "",
             "original": analysis.source_analysis_id,
+            "tools_changed": (
+                await analysis_service.tools_changed(analysis)
+                or request.query_params.get("tools_changed") == "1"
+            ),
         }
-        events = await analysis_service.get_checkpoint_timeline(
-            analysis.langgraph_thread_id
+        events = (
+            await analysis_service.get_checkpoint_timeline(
+                analysis.langgraph_thread_id,
+                analysis.head_checkpoint_id,
+                analysis.system_prompt,
+            )
+            if analysis.head_checkpoint_id
+            else []
         )
-        branch_ids = [fork.id for fork in analysis.forks]
-        for fork in analysis.forks:
-            for event in events:
-                if event["checkpoint_id"] == fork.source_checkpoint_id:
-                    event["branches"].append(fork.id)
-                    break
-        if not events:
-            events = [{
-                "id": 1,
-                "checkpoint_id": "",
-                "title": "Analysis Started",
-                "description": f"Target PR #{analysis.pull_request.github_pr_number if analysis.pull_request else ''}",
-                "data": f"Thread ID: {analysis.langgraph_thread_id}",
-                "branches": branch_ids,
-            }]
-        if analysis.status == RunStatus.COMPLETED:
-            events[-1]["description"] = f"Completed · found {len(findings_list)} issues"
-            if findings_list:
-                events[-1]["data"] += "\n\nFindings:\n" + "\n".join(
-                    [
-                        f"- {finding.file_path}:{finding.start_line}: {finding.description}"
-                        for finding in findings_list
-                    ]
-                )
+        for event in events:
+            event["branches"] = [
+                fork.id
+                for fork in analysis.forks
+                if fork.source_checkpoint_id == event["checkpoint_id"]
+            ]
     else:
         try:
             rule_generation = await generation_service.get_generation(
@@ -377,14 +366,36 @@ async def run_log(
             "rule_name": rule_generation.rule_name,
             "rule_id": rule_generation.generated_rule_id,
             "error": rule_generation.error_message,
+            "rule_code": (
+                rule_generation.generated_rule.code
+                if rule_generation.generated_rule
+                else None
+            ),
             "input_tokens": rule_generation.input_tokens,
             "output_tokens": rule_generation.output_tokens,
             "total_tokens": (
                 rule_generation.input_tokens + rule_generation.output_tokens
             ),
-            "original": None,
+            "original": rule_generation.source_generation_id,
+            "tools_changed": (
+                await generation_service.skills_changed(rule_generation)
+                or request.query_params.get("tools_changed") == "1"
+            ),
         }
-        events = []
+        events = (
+            await analysis_service.get_checkpoint_timeline(
+                rule_generation.langgraph_thread_id,
+                rule_generation.head_checkpoint_id,
+            )
+            if rule_generation.head_checkpoint_id
+            else []
+        )
+        for event in events:
+            event["branches"] = [
+                fork.id
+                for fork in rule_generation.forks
+                if fork.source_checkpoint_id == event["checkpoint_id"]
+            ]
 
     return render(
         request,
@@ -408,28 +419,102 @@ async def fork(
     run_id: int,
     current_user: User = Depends(get_current_activated_user),  # noqa: B008
     analysis_service: AnalysisManagementService = Depends(get_analysis_service),  # noqa: B008
+    generation_service: RuleGenerationService = Depends(
+        get_rule_generation_service
+    ),  # noqa: B008
 ):
     data = await request.form()
     generation = data.get("generation") == "1"
     event_id = str(data.get("event", "1"))
     checkpoint_id = str(data.get("checkpoint_id", "") or event_id)
+    checkpoint_ns = str(data.get("checkpoint_ns", ""))
     instruction = str(data.get("instruction", ""))
 
     if generation:
-        raise HTTPException(
-            status_code=400,
-            detail="Rule-generation checkpoint forks are not available.",
-        )
-
-    fork_run, drifted = await analysis_service.create_fork(
-        project_id=project_id,
-        user_id=current_user.id,
-        source_analysis_id=run_id,
-        checkpoint_id=checkpoint_id,
-        instruction=instruction,
-    )
+        try:
+            source_generation = await generation_service.get_generation(
+                project_id=project_id,
+                generation_id=run_id,
+                user_id=current_user.id,
+            )
+            timeline = await analysis_service.get_checkpoint_timeline(
+                source_generation.langgraph_thread_id,
+                source_generation.head_checkpoint_id,
+            )
+            selected = next(
+                (
+                    event
+                    for event in timeline
+                    if event["checkpoint_id"] == checkpoint_id
+                    and event["checkpoint_ns"] == checkpoint_ns
+                    and event["can_fork"]
+                ),
+                None,
+            )
+            if selected is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Choose a resumable message checkpoint from this generation.",
+                )
+            fork_run, drifted = await generation_service.create_fork(
+                project_id=project_id,
+                generation_id=run_id,
+                user_id=current_user.id,
+                checkpoint_id=checkpoint_id,
+                checkpoint_ns=checkpoint_ns,
+                instruction=instruction,
+            )
+        except RuleGenerationNotFoundError as error:
+            raise HTTPException(status_code=404, detail=str(error)) from error
+        except RuleGenerationPermissionError as error:
+            raise HTTPException(status_code=403, detail=str(error)) from error
+        except RuleGenerationValidationError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        url = f"/projects/{project_id}/generations/{fork_run.id}/log?original={run_id}&tools_changed={int(drifted)}"
+    else:
+        try:
+            source_analysis, _ = await analysis_service.get_analysis_result(
+                project_id=project_id,
+                user_id=current_user.id,
+                analysis_id=run_id,
+            )
+            timeline = await analysis_service.get_checkpoint_timeline(
+                source_analysis.langgraph_thread_id,
+                source_analysis.head_checkpoint_id,
+                source_analysis.system_prompt,
+            )
+            selected = next(
+                (
+                    event
+                    for event in timeline
+                    if event["checkpoint_id"] == checkpoint_id
+                    and event["checkpoint_ns"] == checkpoint_ns
+                    and event["can_fork"]
+                ),
+                None,
+            )
+            if selected is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Choose a resumable message checkpoint from this analysis.",
+                )
+            fork_run, drifted = await analysis_service.create_fork(
+                project_id=project_id,
+                user_id=current_user.id,
+                source_analysis_id=run_id,
+                checkpoint_id=checkpoint_id,
+                checkpoint_ns=selected["checkpoint_ns"],
+                instruction=instruction,
+            )
+        except AnalysisNotFoundError as error:
+            raise HTTPException(status_code=404, detail=str(error)) from error
+        except AnalysisPermissionDeniedError as error:
+            raise HTTPException(status_code=403, detail=str(error)) from error
+        except AnalysisValidationError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        url = f"/projects/{project_id}/analyses/{fork_run.id}/log?original={run_id}&tools_changed={int(drifted)}"
     return RedirectResponse(
-        f"/projects/{project_id}/analyses/{fork_run.id}/log?original={run_id}&event={event_id}",
+        f"{url}&event={event_id}",
         status_code=303,
     )
 

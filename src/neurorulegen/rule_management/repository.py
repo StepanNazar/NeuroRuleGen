@@ -232,6 +232,7 @@ class SQLAlchemyRuleGenerationRepository(RuleGenerationRepository):
                 selectinload(RuleGeneration.model).selectinload(AIModel.provider),
                 selectinload(RuleGeneration.started_by_user),
                 selectinload(RuleGeneration.generated_rule),
+                selectinload(RuleGeneration.forks),
             )
             .where(*conditions)
         )

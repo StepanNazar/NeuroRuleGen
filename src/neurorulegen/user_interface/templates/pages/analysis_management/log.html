@@ -41,19 +41,21 @@
           <dd class="col-12 col-md-8 text-break">
             <code>{{ run.base_commit|default('', true) or '—' }} / {{ run.head_commit|default('', true) or '—' }}</code>
           </dd>
-          <dt class="col-12 col-md-4 text-body-secondary">MCP / Agent Skills snapshot</dt>
-          <dd class="col-12 col-md-8 text-break">
-            {% set mcp_names = run.mcp_names|default([]) %}
-            {% set skill_names = run.skill_names|default([]) %}
-            {{ ((mcp_names + skill_names)|join(', ')) or '—' }}
-          </dd>
+          <dt class="col-12 col-md-4 text-body-secondary">Additional instruction</dt>
+          <dd class="col-12 col-md-8 text-break">{{ run.instruction or '—' }}</dd>
         {% endif %}
       </dl>
-      <p>
-        {{ 'Initial instruction' if generation else 'System prompt snapshot / additional instruction' }}
-      </p>
-      <pre class="p-3 border rounded bg-body-tertiary text-break overflow-auto mb-0">
-{{ instruction }}</pre>
+      {% if generation %}
+        <p>Initial instruction</p>
+        <pre class="p-3 border rounded bg-body-tertiary text-break overflow-auto mb-0">{{ instruction }}</pre>
+        {% if run.rule_code %}
+          <p class="mt-3 mb-2">Generated rule</p>
+          <pre class="p-3 border rounded bg-body-tertiary text-break overflow-auto mb-0"><code>{{ run.rule_code }}</code></pre>
+        {% endif %}
+      {% else %}
+        <p>System prompt snapshot</p>
+        <pre class="p-3 border rounded bg-body-tertiary text-break overflow-auto mb-0">{{ run.system_prompt }}</pre>
+      {% endif %}
       {% if generation and run.error %}
         <p class="alert alert-danger mt-3 mb-0">{{ run.error }}</p>
       {% elif generation and run.status in ['Pending', 'Running'] %}
@@ -71,14 +73,13 @@
         >original run #{{ original }} </a
       >.
     </p>
-    {% if not generation %}
+  {% endif %}
+  {% if run.tools_changed %}
       <p class="alert alert-warning">
-        MCP / Skills have changed; continuing may produce different results or fail.
+        {% if generation %}Agent Skills have changed.{% else %}MCP or Agent Skills have changed.{% endif %}
+        Continuing uses the current configuration and may behave differently or fail.
       </p>
-    {% endif %}
   {% endif %}
-  {% if not generation %}
-    {% include 'components/run_timeline.html' %}
-  {% endif %}
+  {% include 'components/run_timeline.html' %}
 {% endblock %}
 {% block page_scripts %}{{ vite_assets('js/run_log.js') }}{% endblock %}

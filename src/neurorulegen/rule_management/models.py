@@ -9,6 +9,7 @@ from sqlalchemy import (
     ForeignKey,
     Identity,
     Integer,
+    LargeBinary,
     Text,
     UniqueConstraint,
     func,
@@ -98,6 +99,9 @@ class RuleGeneration(Base):
     )
     source_checkpoint_ns: Mapped[str | None] = mapped_column(Text)
     source_checkpoint_id: Mapped[str | None] = mapped_column(Text)
+    head_checkpoint_id: Mapped[str | None] = mapped_column(Text)
+    repo_commit_sha: Mapped[str | None] = mapped_column(Text)
+    skills_config_hash: Mapped[bytes | None] = mapped_column(LargeBinary)
     input_tokens: Mapped[int] = mapped_column(BigInteger, server_default="0")
     output_tokens: Mapped[int] = mapped_column(BigInteger, server_default="0")
     cache_write_input_tokens: Mapped[int] = mapped_column(
