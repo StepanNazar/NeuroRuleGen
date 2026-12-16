@@ -133,6 +133,7 @@ class RuleGenerationService:
             iteration_count=iteration_count,
             langgraph_thread_id=f"rule-generation-{uuid.uuid4().hex}",
         )
+        generation.skills_config_hash = await self.compute_skills_hash(project_id)
         await self.generation_repository.commit()
         return generation
 
@@ -219,7 +220,10 @@ class RuleGenerationService:
         return fork, source.skills_config_hash != skills_hash
 
     async def skills_changed(self, generation: RuleGeneration) -> bool:
-        if generation.mode == GenerationMode.SIMPLE:
+        if (
+            generation.mode == GenerationMode.SIMPLE
+            or generation.skills_config_hash is None
+        ):
             return False
         current_hash = await self.compute_skills_hash(generation.project_id)
         return generation.skills_config_hash != current_hash

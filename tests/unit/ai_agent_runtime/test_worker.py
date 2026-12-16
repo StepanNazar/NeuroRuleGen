@@ -2,6 +2,7 @@ import asyncio
 from types import SimpleNamespace
 
 from neurorulegen.ai_agent_runtime import worker as worker_module
+from neurorulegen.ai_agent_runtime.worker import _diff_files_at_commits
 from neurorulegen.ai_agent_runtime.worker import AnalysisWorker
 from neurorulegen.common.enums import RunStatus
 from neurorulegen.rule_management.models import GenerationMode, RuleState
@@ -27,6 +28,22 @@ class FakeSessionFactory:
                 return False
 
         return SessionContext()
+
+
+def test_diff_file_snapshot_uses_original_commit_for_deleted_files():
+    diff = """diff --git a/src/old.py b/src/old.py
+deleted file mode 100644
+--- a/src/old.py
++++ /dev/null
+diff --git a/src/new.py b/src/new.py
+new file mode 100644
+--- /dev/null
++++ b/src/new.py
+"""
+    assert _diff_files_at_commits(diff, "base", "head") == [
+        ("src/old.py", "base"),
+        ("src/new.py", "head"),
+    ]
 
 
 def test_process_analysis_uses_starter_oauth_and_closes_session_before_agent(
@@ -215,13 +232,21 @@ def test_process_rule_generation_persists_generated_rule_as_draft(monkeypatch):
             persisted_rule.update(kwargs)
             return SimpleNamespace(id=91)
 
-    async def generate_rule(model, description, usage_handler):
+    async def generate_rule(
+        model,
+        description,
+        usage_handler,
+        project_system_prompt=None,
+        checkpointer=None,
+        thread_id=None,
+    ):
         return "def check(repo):\n    repo.report('app.py', 1, 'Found')\n"
 
     persisted_rule = {}
     task = SimpleNamespace(
         id=72,
         project_id=9,
+        langgraph_thread_id="worker-simple",
         project=SimpleNamespace(additional_system_prompt=None),
         started_by_user_id=42,
         model_id=17,

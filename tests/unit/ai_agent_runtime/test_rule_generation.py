@@ -18,6 +18,10 @@ from neurorulegen.ai_agent_runtime.rule_generation import (
     generate_simple_rule,
     validate_rule_code,
 )
+from neurorulegen.analysis_management.run_history import (
+    get_checkpoint_bounds,
+    get_checkpoint_timeline,
+)
 from neurorulegen.ai_agent_runtime.sandbox.session import LocalTempDirSandbox
 from neurorulegen.rule_management.generation_services import (
     RuleGenerationNameConflictError,
@@ -90,6 +94,34 @@ def test_simple_generation_uses_one_model_response():
     assert ToolAwareFakeChatModel.calls == 1
 
 
+def test_simple_generation_records_system_human_and_ai_messages():
+    model = ToolAwareFakeChatModel(
+        messages=iter([AIMessage(content=f"```python\n{RULE_CODE}\n```")])
+    )
+    checkpointer = InMemorySaver()
+
+    async def generate():
+        result = await generate_simple_rule(
+            model=model,
+            description="find the problem",
+            usage_handler=UsageMetadataCallbackHandler(),
+            project_system_prompt="Project guidance",
+            checkpointer=checkpointer,
+            thread_id="simple-history",
+        )
+        head_id = await get_checkpoint_bounds(checkpointer, "simple-history")
+        timeline = await get_checkpoint_timeline(
+            checkpointer, "simple-history", head_id
+        )
+        return result, timeline
+
+    result, timeline = asyncio.run(generate())
+    messages = [message for event in timeline for message in event["messages"]]
+    assert "def check" in result
+    assert [message["role"] for message in messages] == ["System", "User", "AI"]
+    assert "Project guidance" in messages[0]["content"]
+
+
 def test_iterative_generation_includes_project_prompt_and_enabled_skills():
     ToolAwareFakeChatModel.calls = 0
     ToolAwareFakeChatModel.seen_messages = []
@@ -118,7 +150,10 @@ def test_iterative_generation_includes_project_prompt_and_enabled_skills():
 
     result = asyncio.run(generate())
     assert "Problem detected" in result
-    prompt = _message_text_for_test(ToolAwareFakeChatModel.seen_messages[0][0])
+    prompt = "\n".join(
+        _message_text_for_test(message)
+        for message in ToolAwareFakeChatModel.seen_messages[0]
+    )
     assert "Use the project's finding message style." in prompt
     assert "Available Skills" in prompt
     assert "rule-guidelines" in prompt
@@ -818,6 +853,9 @@ class FakeAIConfigurationRepository:
 
     async def get_models_for_provider(self, provider_id):
         return [SimpleNamespace(id=11, model_identifier="fake-model")]
+
+    async def get_agent_skills(self, project_id):
+        return []
 
 
 class FakeRuleRepository:

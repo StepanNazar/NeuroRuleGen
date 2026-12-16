@@ -1,9 +1,11 @@
 """Background Analysis Worker process: polls pending analyses, fetches PR from GitHub, runs agent, and tracks tokens."""
 
 import asyncio
+import hashlib
 import json
 import logging
 import multiprocessing
+import re
 import traceback
 from pathlib import Path
 from typing import Any
@@ -21,6 +23,9 @@ from neurorulegen.analysis_management.models import AIAnalysis, RunStatus
 from neurorulegen.analysis_management.repository import (
     SQLAlchemyAIAnalysisRepository,
     SQLAlchemyAIFindingRepository,
+)
+from neurorulegen.analysis_management.run_history import (
+    get_checkpoint_bounds,
 )
 from neurorulegen.common.config import get_settings
 from neurorulegen.common.db import create_database
@@ -51,6 +56,24 @@ from neurorulegen.rule_management.repository import (
 )
 
 logger = logging.getLogger("ai_analysis_worker")
+
+
+def _diff_files_at_commits(
+    diff: str,
+    base_sha: str,
+    head_sha: str,
+) -> list[tuple[str, str]]:
+    files: list[tuple[str, str]] = []
+    for section in re.split(r"(?m)(?=^diff --git )", diff):
+        header = section.splitlines()[0] if section else ""
+        match = re.match(r"^diff --git a/(.*?) b/(.*)$", header)
+        if match is None:
+            continue
+        deleted = re.search(r"(?m)^\+\+\+ /dev/null$", section) is not None
+        filename = match.group(1) if deleted else match.group(2)
+        if filename:
+            files.append((filename, base_sha if deleted else head_sha))
+    return list(dict.fromkeys(files))
 
 
 class AnalysisWorker:
@@ -176,6 +199,7 @@ class AnalysisWorker:
         usage_handler = None
         generated_code = None
         failure = None
+        repo_commit_sha = getattr(task, "repo_commit_sha", None)
         try:
             project_system_prompt = task.project.additional_system_prompt
             skills_files: dict[str, str] = {}
@@ -235,6 +259,9 @@ class AnalysisWorker:
                     model,
                     task.initial_instruction,
                     usage_handler,
+                    project_system_prompt,
+                    checkpointer,
+                    task.langgraph_thread_id,
                 )
             else:
                 repo_url = task.project.github_repo_url
@@ -263,12 +290,11 @@ class AnalysisWorker:
                         raise ValueError(
                             "GitHub did not return a default branch for the project."
                         )
-                    commit_sha = await github_client.resolve_commit(
-                        repo_owner,
-                        repo_name,
-                        default_branch,
+                    commit_sha = repo_commit_sha or await github_client.resolve_commit(
+                        repo_owner, repo_name, default_branch,
                         user_id=task.started_by_user_id,
                     )
+                    repo_commit_sha = commit_sha
                     repo_files = await GitHubCommitRepoSource(
                         github_client=github_client,
                         repo_owner=repo_owner,
@@ -310,6 +336,9 @@ class AnalysisWorker:
                             thread_id=task.langgraph_thread_id,
                             project_system_prompt=project_system_prompt,
                             skills_files=skills_files,
+                            resume_checkpoint_id=task.source_checkpoint_id,
+                            resume_checkpoint_ns=task.source_checkpoint_ns or "",
+                            continuation_instruction=task.continuation_instruction,
                         )
                     elif task.mode == GenerationMode.MULTI_AGENT:
                         generated_code = await generate_multi_agent_rule(
@@ -322,6 +351,9 @@ class AnalysisWorker:
                             thread_id=task.langgraph_thread_id,
                             project_system_prompt=project_system_prompt,
                             skills_files=skills_files,
+                            resume_checkpoint_id=task.source_checkpoint_id,
+                            resume_checkpoint_ns=task.source_checkpoint_ns or "",
+                            continuation_instruction=task.continuation_instruction,
                         )
                     else:
                         raise ValueError(f"Unsupported generation mode: {task.mode}.")
@@ -347,6 +379,21 @@ class AnalysisWorker:
                 generation.cache_write_input_tokens_long_ttl = usage[
                     "cache_write_input_tokens_long_ttl"
                 ]
+                generation.repo_commit_sha = repo_commit_sha
+                if task.mode != GenerationMode.SIMPLE:
+                    generation.skills_config_hash = hashlib.sha256(
+                        json.dumps(
+                            [
+                                {"name": name, "content": content}
+                                for name, content in sorted(skills_files.items())
+                            ],
+                            sort_keys=True,
+                        ).encode()
+                    ).digest()
+                if hasattr(checkpointer, "alist"):
+                    generation.head_checkpoint_id = await get_checkpoint_bounds(
+                        checkpointer, task.langgraph_thread_id
+                    )
                 if failure is not None:
                     generation.status = RunStatus.FAILED
                     generation.error_message = failure
@@ -422,6 +469,7 @@ class AnalysisWorker:
         repo_url = task.pull_request.project.github_repo_url
 
         mcp_client = None
+        checkpoint_head_id = None
         try:
             if not repo_url:
                 raise ValueError(
@@ -440,30 +488,44 @@ class AnalysisWorker:
                     )
                 )
                 user_id = task.started_by_user_id
-                pr_data = await github_client.get_pull_request(
-                    repo_url, pr_number, user_id=user_id
-                )
-                base_sha = pr_data.get("base", {}).get("sha", "")
-                head_sha = pr_data.get("head", {}).get("sha", "")
-
-                diff_text = task.diff
-                if not diff_text:
+                if task.source_checkpoint_id:
+                    base_sha = task.base_commit_hash
+                    head_sha = task.head_commit_hash
+                    diff_text = task.diff or ""
+                    if not base_sha or not head_sha or not diff_text:
+                        raise ValueError(
+                            "The source analysis has no complete PR snapshot."
+                        )
+                else:
+                    pr_data = await github_client.get_pull_request(
+                        repo_url, pr_number, user_id=user_id
+                    )
+                    base_sha = pr_data.get("base", {}).get("sha", "")
+                    head_sha = pr_data.get("head", {}).get("sha", "")
+                    diff_text = task.diff or ""
+                if not diff_text and not task.source_checkpoint_id:
                     diff_text = await github_client.get_pull_request_diff(
                         repo_url, pr_number, user_id=user_id
                     )
 
                 # 2. Fetch changed files content (skipping deleted files)
-                pr_files = await github_client.get_pull_request_files(
-                    repo_url, pr_number, user_id=user_id
-                )
                 project_files: dict[str, str] = {}
-                for f in pr_files:
-                    filename = f.get("filename")
-                    status = f.get("status", "")
-                    if not filename or status == "removed":
-                        continue
+                if task.source_checkpoint_id:
+                    changed_files = _diff_files_at_commits(diff_text, base_sha, head_sha)
+                else:
+                    pr_files = await github_client.get_pull_request_files(
+                        repo_url, pr_number, user_id=user_id
+                    )
+                    changed_files = [
+                        (
+                            file.get("filename"),
+                            base_sha if file.get("status") == "deleted" else head_sha,
+                        )
+                        for file in pr_files
+                        if file.get("filename") and file.get("status") != "removed"
+                    ]
+                for filename, ref in changed_files:
                     try:
-                        ref = base_sha if status == "deleted" else head_sha
                         content = await github_client.get_file_content(
                             repo_url, filename, ref=ref, user_id=user_id
                         )
@@ -552,13 +614,10 @@ class AnalysisWorker:
             )
 
             # 4. Invoke agent (handling US-24 forking if source checkpoint is provided)
-            input_message = (
-                f"Analyze the following Pull Request code diff for Python quality issues and security:\n\n{diff_text}"
-            )
-            if task.continuation_instruction:
-                input_message += f"\n\nAdditional instruction: {task.continuation_instruction}"
-
             if task.source_checkpoint_id:
+                input_message = (task.continuation_instruction or "").strip()
+                if not input_message:
+                    raise ValueError("A continuation instruction is required.")
                 source_config = {
                     "configurable": {
                         "thread_id": task.langgraph_thread_id,
@@ -572,9 +631,18 @@ class AnalysisWorker:
                 fork_config = await agent.aupdate_state(
                     source_config,
                     {"messages": [HumanMessage(content=input_message)]},
+                    as_node="tools",
                 )
                 await agent.ainvoke(None, fork_config)
             else:
+                input_message = (
+                    "Analyze the following Pull Request code diff for Python "
+                    f"quality issues and security:\n\n{diff_text}"
+                )
+                if task.continuation_instruction:
+                    input_message += (
+                        f"\n\nAdditional instruction: {task.continuation_instruction}"
+                    )
                 config = {
                     "configurable": {
                         "thread_id": task.langgraph_thread_id,
@@ -583,6 +651,12 @@ class AnalysisWorker:
                 }
                 await agent.ainvoke({"messages": [HumanMessage(content=input_message)]}, config=config)
 
+            if hasattr(checkpointer, "alist"):
+                checkpoint_head_id = await get_checkpoint_bounds(
+                    checkpointer,
+                    task.langgraph_thread_id,
+                    task.source_checkpoint_ns or "",
+                )
             run_status = RunStatus.COMPLETED
             error_msg = None
 
@@ -623,6 +697,13 @@ class AnalysisWorker:
 
             async with sessionmaker() as session:
                 analysis_repo = SQLAlchemyAIAnalysisRepository(session)
+                analysis = (
+                    await analysis_repo.get_by_id(task.id)
+                    if hasattr(analysis_repo, "get_by_id")
+                    else None
+                )
+                if analysis is not None:
+                    analysis.head_checkpoint_id = checkpoint_head_id
                 await analysis_repo.update_token_usage(
                     analysis_id=task.id,
                     input_tokens=input_tokens,

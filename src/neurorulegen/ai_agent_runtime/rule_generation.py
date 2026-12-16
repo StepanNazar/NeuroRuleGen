@@ -150,14 +150,39 @@ async def generate_simple_rule(
     model: Any,
     description: str,
     usage_handler: UsageMetadataCallbackHandler,
+    project_system_prompt: str | None = None,
+    checkpointer: BaseCheckpointSaver | None = None,
+    thread_id: str | None = None,
 ) -> str:
-    response = await model.ainvoke(
-        [
-            SystemMessage(content=RULE_SYSTEM_PROMPT),
-            HumanMessage(content=description),
-        ],
-        config={"callbacks": [usage_handler]},
+    async def invoke_model(state: SimpleRuleState) -> dict[str, list[AnyMessage]]:
+        response = await model.ainvoke(state["messages"])
+        return {"messages": [response]}
+
+    graph = StateGraph(SimpleRuleState)
+    graph.add_node("model", invoke_model)
+    graph.add_edge(START, "model")
+    graph.add_edge("model", END)
+    app = graph.compile(checkpointer=checkpointer)
+    config: dict[str, Any] = {"callbacks": [usage_handler]}
+    if checkpointer is not None:
+        if not thread_id:
+            raise ValueError("A thread ID is required when checkpointing generation.")
+        config["configurable"] = {"thread_id": thread_id}
+    result = await app.ainvoke(
+        {
+            "messages": [
+                SystemMessage(
+                    content=_with_project_system_prompt(
+                        RULE_SYSTEM_PROMPT,
+                        project_system_prompt,
+                    )
+                ),
+                HumanMessage(content=description),
+            ]
+        },
+        config=config,
     )
+    response = result["messages"][-1]
     return validate_rule_code(_extract_code(_message_text(response)))
 
 
@@ -171,6 +196,9 @@ async def generate_iterative_rule(
     thread_id: str | None = None,
     project_system_prompt: str | None = None,
     skills_files: dict[str, str] | None = None,
+    resume_checkpoint_id: str | None = None,
+    resume_checkpoint_ns: str = "",
+    continuation_instruction: str | None = None,
 ) -> str:
     backend = DeepAgentsSandboxAdapter(sandbox)
     agent_backend, skills_middleware, skills_store = _build_agent_backend(
@@ -189,10 +217,6 @@ async def generate_iterative_rule(
     agent = create_agent(
         model=model,
         tools=[],
-        system_prompt=_with_project_system_prompt(
-            ITERATIVE_SYSTEM_PROMPT,
-            project_system_prompt,
-        ),
         middleware=[
             guard,
             filesystem,
@@ -212,15 +236,47 @@ async def generate_iterative_rule(
         if not thread_id:
             raise ValueError("A thread ID is required when checkpointing generation.")
         config["configurable"] = {"thread_id": thread_id}
-    result = await agent.ainvoke(
-        {
-            "messages": [HumanMessage(content=description)],
-            "rule_code": RULE_TEMPLATE,
-            "test_files": {},
-            "budget_warning_sent": False,
-        },
-        config=config,
-    )
+    if resume_checkpoint_id:
+        source_config = {
+            "configurable": {
+                **config["configurable"],
+                "checkpoint_id": resume_checkpoint_id,
+                "checkpoint_ns": resume_checkpoint_ns,
+            }
+        }
+        snapshot = await agent.aget_state(source_config)
+        await _restore_workspace(sandbox, snapshot.values)
+        fork_config = await agent.aupdate_state(
+            source_config,
+            {
+                "messages": _continued_messages(
+                    snapshot.values.get("messages", []),
+                    continuation_instruction,
+                ),
+                "run_model_call_count": 0,
+                "budget_warning_sent": False,
+            },
+            as_node="tools",
+        )
+        result = await agent.ainvoke(None, {**fork_config, "callbacks": [usage_handler]})
+    else:
+        result = await agent.ainvoke(
+            {
+                "messages": [
+                    SystemMessage(
+                        content=_with_project_system_prompt(
+                            ITERATIVE_SYSTEM_PROMPT,
+                            project_system_prompt,
+                        )
+                    ),
+                    HumanMessage(content=description),
+                ],
+                "rule_code": RULE_TEMPLATE,
+                "test_files": {},
+                "budget_warning_sent": False,
+            },
+            config=config,
+        )
     try:
         rule_code = await sandbox.read_file("/workspace/rule.py")
     except FileNotFoundError:
@@ -278,6 +334,10 @@ class IterativeRuleState(AgentState):
     budget_warning_sent: bool
 
 
+class SimpleRuleState(TypedDict):
+    messages: Annotated[list[AnyMessage], add_messages]
+
+
 class MultiAgentRuleState(TypedDict):
     rule_code: Annotated[str, _replace_value]
     test_files: Annotated[dict[str, str], _merge_test_files]
@@ -301,6 +361,9 @@ async def generate_multi_agent_rule(
     thread_id: str,
     project_system_prompt: str | None = None,
     skills_files: dict[str, str] | None = None,
+    resume_checkpoint_id: str | None = None,
+    resume_checkpoint_ns: str = "",
+    continuation_instruction: str | None = None,
 ) -> str:
     sandbox_backend = DeepAgentsSandboxAdapter(sandbox)
     backend, skills_middleware, _skills_store = _build_agent_backend(
@@ -611,8 +674,8 @@ async def generate_multi_agent_rule(
         {"critic_model": "critic_model", END: END},
     )
 
-    result = await graph.compile(checkpointer=checkpointer).ainvoke(
-        {
+    compiled_graph = graph.compile(checkpointer=checkpointer)
+    initial_state = {
             "rule_code": RULE_TEMPLATE,
             "test_files": {},
             "feedback": "",
@@ -629,16 +692,106 @@ async def generate_multi_agent_rule(
                 SystemMessage(content=critic_system_prompt),
                 HumanMessage(content=description),
             ],
-        },
-        config={
+        }
+    config = {
             "configurable": {
                 "thread_id": thread_id,
                 "checkpoint_ns": "",
             },
             "callbacks": [usage_handler],
-        },
-    )
+        }
+    if resume_checkpoint_id:
+        source_config = {
+            "configurable": {
+                **config["configurable"],
+                "checkpoint_id": resume_checkpoint_id,
+                "checkpoint_ns": resume_checkpoint_ns,
+            }
+        }
+        snapshot = await compiled_graph.aget_state(source_config)
+        values = snapshot.values
+        await _restore_workspace(sandbox, values)
+        parent = (
+            await compiled_graph.aget_state(snapshot.parent_config)
+            if snapshot.parent_config
+            else None
+        )
+        parent_values = parent.values if parent else {}
+        channel = next(
+            (
+                key
+                for key in ("writer_messages", "critic_messages")
+                if values.get(key, []) != parent_values.get(key, [])
+            ),
+            "writer_messages",
+        )
+        state_update: dict[str, Any] = {
+            channel: _continued_messages(
+                values.get(channel, []),
+                continuation_instruction,
+            ),
+            "model_calls": 0,
+            "max_model_calls": max_model_calls,
+            "passed": False,
+            "verdict_submitted": False,
+        }
+        if channel == "writer_messages":
+            state_update["writer_error"] = ""
+        fork_config = await compiled_graph.aupdate_state(
+            source_config,
+            state_update,
+            as_node="writer_tools" if channel == "writer_messages" else "critic_tools",
+        )
+        result = await compiled_graph.ainvoke(
+            None,
+            {**fork_config, "callbacks": [usage_handler]},
+        )
+    else:
+        result = await compiled_graph.ainvoke(initial_state, config=config)
     return validate_rule_code(result["rule_code"])
+
+
+async def _restore_workspace(sandbox: SandboxSession, values: dict[str, Any]) -> None:
+    rule_code = values.get("rule_code")
+    if isinstance(rule_code, str):
+        await sandbox.write_files({"rule.py": rule_code}, "/workspace")
+    test_files = values.get("test_files", {})
+    if isinstance(test_files, dict):
+        await sandbox.write_files(
+            {
+                path: content
+                for path, content in test_files.items()
+                if isinstance(path, str) and isinstance(content, str)
+            },
+            "/workspace/test_repo",
+        )
+
+
+def _continued_messages(
+    messages: list[Any],
+    instruction: str | None,
+) -> list[Any]:
+    updated = list(messages)
+    completed_calls = {
+        message.tool_call_id
+        for message in updated
+        if isinstance(message, ToolMessage)
+    }
+    for message in updated:
+        if isinstance(message, AIMessage):
+            for call in message.tool_calls:
+                if call["id"] not in completed_calls:
+                    updated.append(
+                        ToolMessage(
+                            content="Interrupted by user instruction.",
+                            tool_call_id=call["id"],
+                        )
+                    )
+                    completed_calls.add(call["id"])
+    if not instruction or not instruction.strip():
+        raise ValueError("A continuation instruction is required.")
+    updated.append(HumanMessage(content=instruction.strip()))
+    return updated
 
 
 async def _execute_filesystem_tool(
@@ -772,7 +925,10 @@ def _model_budget_warning(
     remaining_model_calls: int,
     max_model_calls: int,
 ) -> str | None:
-    warning_threshold = max(3, math.ceil(max_model_calls * 0.3))
+    warning_threshold = min(
+        max_model_calls,
+        max(3, math.ceil(max_model_calls * 0.3)),
+    )
     if remaining_model_calls > warning_threshold:
         return None
     return (
