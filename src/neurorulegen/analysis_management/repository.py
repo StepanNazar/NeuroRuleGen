@@ -1,4 +1,4 @@
-"""Repository abstractions and SQLAlchemy implementation for analysis management."""
+"""Repository abstractions and SQLAlchemy implementation for analysis management"""
 
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
